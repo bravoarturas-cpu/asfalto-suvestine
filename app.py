@@ -1,8 +1,9 @@
 import io
 import json
+import time
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageOps
 from google import genai
 from google.genai import types
 
@@ -13,12 +14,12 @@ st.set_page_config(
 )
 
 st.title("🛣️ Asfalto važtaraščių suvestinė")
-st.caption("Įkelk arba nufotografuok svėrimo čekius – programa juos nuskaitys, patikrins svorius ir paruoš Excel suvestinę.")
+st.caption("Įkelk arba nufotografuok svėrimo čekius – programa juos nuskaitys, patikrins svorius, atpažins rankraštines pastabas ir paruoš Excel suvestinę.")
 
-# --- Šoninė juosta (nustatymai ir komanda) ---
+# --- Šoninė juosta ---
 with st.sidebar:
     st.header("Objekto nustatymai")
-    objektas = st.text_input("Objekto pavadinimas", placeholder="Pvz., Molėtų g. remontas")
+    objektas = st.text_input("Objekto pavadinimas (Excel failui)", placeholder="Pvz., Vyžuonų g. Utena")
     dienos_planas = st.number_input("Dienos planas (t)", min_value=0.0, value=0.0, step=10.0)
 
     api_key = ""
@@ -35,40 +36,119 @@ with st.sidebar:
             help="Įvesk raktą arba išsaugok jį Streamlit Secrets nustatymuose.",
         )
 
+    with st.expander("Techniniai nustatymai"):
+        modelio_pav = st.text_input("Gemini modelis", value="gemini-3.8-flash").strip()
+        if st.button("Patikrinti pasiekiamus modelius", use_container_width=True):
+            if not api_key:
+                st.error("Nėra API rakto.")
+            else:
+                try:
+                    test_client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(timeout=15_000),
+                    )
+                    modeliai = [
+                        m.name.replace("models/", "")
+                        for m in test_client.models.list()
+                        if "flash" in (m.name or "").lower()
+                    ]
+                    if modeliai:
+                        st.code("\n".join(modeliai))
+                    else:
+                        st.info("Flash modelių nerasta.")
+                except Exception as e:
+                    st.error(f"Klaida: {e}")
+
     st.divider()
     st.markdown("**Projekto komanda:**\n- Artūras Baltuška\n- *(čia vėliau įrašysim kitus narius)*")
 
-# --- Sesijos atmintis, kad duomenys nedingtų koreguojant ---
+# --- Sesijos atmintis ---
 if "duomenys" not in st.session_state:
     st.session_state.duomenys = []
 if "apdoroti_failai" not in st.session_state:
     st.session_state.apdoroti_failai = set()
 
 
-def nuskaityti_ceki(nuotrauka: Image.Image, raktas: str) -> dict:
-    client = genai.Client(api_key=raktas)
-    uzklausa = """
-    Iš šios asfalto važtaraščio arba svėrimo čekio nuotraukos ištrauk duomenis.
-    Grąžink TIK JSON objektą su šiais raktais:
-    - "vaztarastis_nr": važtaraščio ar čekio numeris (tekstas; jei nėra, "")
-    - "data": data formatu YYYY-MM-DD (jei nėra, "")
-    - "laikas": laikas formatu HH:MM (jei nėra, "")
-    - "auto_nr": automobilio valstybinis numeris be tarpų, didžiosiomis raidėmis (pvz., ABC123; jei nėra, "")
-    - "misinys": asfalto mišinio markė (pvz., AC 16 AS; jei nėra, "")
-    - "bruto_t": bruto svoris tonomis (skaičius; jei čekyje kilogramais, padalink iš 1000)
-    - "tara_t": taros svoris tonomis (skaičius; jei čekyje kilogramais, padalink iš 1000)
-    - "neto_t": neto svoris tonomis (skaičius; jei čekyje kilogramais, padalink iš 1000)
-    Jei kurio nors skaičiaus nepavyksta rasti, įrašyk 0.0.
-    """
-    atsakas = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=[nuotrauka, uzklausa],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.0,
-        ),
+def paruosti_nuotrauka(failas) -> bytes:
+    failas.seek(0)
+    img = Image.open(failas)
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((1600, 1600))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def nuskaityti_ceki(img_bytes: bytes, raktas: str, modelis: str) -> dict:
+    client = genai.Client(
+        api_key=raktas,
+        http_options=types.HttpOptions(timeout=45_000),
     )
-    rez = json.loads(atsakas.text)
+    uzklausa = """
+    Iš šios lietuviško asfalto svėrimo čekio nuotraukos ištrauk tikslius duomenis.
+    Taisyklės:
+    - Jei mišinio pavadinimas nukeltas į kitą eilutę (pvz., "50/7" ir kitoje eilutėje "0"), sujunk į vientisą tekstą ("AC 11 AN B 50/70").
+    - Jei parašyta "Sverimas 1" ir "Sverimas 2", didesnis svoris yra "bruto_t", mažesnis – "tara_t".
+    - Svorius iš kg paversk į tonas (padalink iš 1000).
+    - Jei ant čekio yra ranka rašytų pastabų (pvz., apie prastovą), nurašyk jas į "pastabos".
+
+    Grąžink TIK JSON objektą su raktais:
+    - "vaztarastis_nr": svėrimo ar važtaraščio numeris (tekstas; jei nėra, "")
+    - "data": data iš "Sverimas 2" (tekstas; jei nėra, "")
+    - "laikas": laikas iš "Sverimas 2" formatu HH:MM (jei nėra, "")
+    - "auto_nr": pilnas automobilio numeris, pvz. "MPS038/TI841" arba "NUT190" (jei nėra, "")
+    - "vezejas": vežėjas (jei nėra, "")
+    - "iskrovimo_vieta": iškrovimo vieta / objektas (jei nėra, "")
+    - "misinys": asfalto mišinio markė (jei nėra, "")
+    - "bruto_t": bruto svoris tonomis (skaičius)
+    - "tara_t": taros svoris tonomis (skaičius)
+    - "neto_t": neto svoris tonomis (skaičius)
+    - "pastabos": ranka rašytos pastabos (jei nėra, "")
+    Jei skaičiaus nėra, įrašyk 0.0.
+    """
+    nuotraukos_dalis = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
+
+    atsakas = None
+    paskutine_klaida = None
+    for rezimas in ("minimal", "budget0", "default"):
+        try:
+            baze = {
+                "response_mime_type": "application/json",
+                "temperature": 0.0,
+            }
+            if rezimas == "minimal":
+                baze["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+            elif rezimas == "budget0":
+                baze["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+            atsakas = client.models.generate_content(
+                model=modelis,
+                contents=[nuotraukos_dalis, uzklausa],
+                config=types.GenerateContentConfig(**baze),
+            )
+            break
+        except Exception as e:
+            paskutine_klaida = e
+            klaidos_tekstas = str(e).lower()
+            if rezimas != "default" and (
+                "thinking" in klaidos_tekstas
+                or "invalid_argument" in klaidos_tekstas
+                or "extra_forbidden" in klaidos_tekstas
+                or "validation" in klaidos_tekstas
+            ):
+                continue
+            raise
+
+    if atsakas is None:
+        raise paskutine_klaida
+
+    tekstas = (atsakas.text or "").strip()
+    if tekstas.startswith("```"):
+        tekstas = tekstas.strip("`")
+        if tekstas.startswith("json"):
+            tekstas = tekstas[4:].strip()
+
+    rez = json.loads(tekstas)
     if isinstance(rez, list) and rez:
         rez = rez[0]
     return rez
@@ -101,14 +181,17 @@ if paleisti:
             st.info("Visi šie failai jau nuskaityti.")
         else:
             progresas = st.progress(0, text="Pradedamas nuskaitymas...")
+            sekmingi = 0
+            bendras_startas = time.time()
+
             for i, failas in enumerate(nauji_failai):
                 progresas.progress(
-                    (i + 1) / len(nauji_failai),
-                    text=f"Skaitomas čekis: {failas.name} ({i + 1}/{len(nauji_failai)})",
+                    i / len(nauji_failai),
+                    text=f"Paruošiama ir skaitoma: {failas.name} ({i + 1}/{len(nauji_failai)})...",
                 )
                 try:
-                    img = Image.open(failas).convert("RGB")
-                    d = nuskaityti_ceki(img, api_key)
+                    img_bytes = paruosti_nuotrauka(failas)
+                    d = nuskaityti_ceki(img_bytes, api_key, modelio_pav)
 
                     bruto = round(float(d.get("bruto_t") or 0.0), 3)
                     tara = round(float(d.get("tara_t") or 0.0), 3)
@@ -117,7 +200,10 @@ if paleisti:
                     data = str(d.get("data") or "").strip()
                     laikas = str(d.get("laikas") or "").strip()
                     auto = str(d.get("auto_nr") or "").strip().upper()
+                    vezejas = str(d.get("vezejas") or "").strip()
+                    vieta = str(d.get("iskrovimo_vieta") or "").strip()
                     misinys = str(d.get("misinys") or "").strip()
+                    pastabos = str(d.get("pastabos") or "").strip()
 
                     ispejimai = []
                     if bruto > 0 and tara > 0 and abs((bruto - tara) - neto) > 0.05:
@@ -126,7 +212,7 @@ if paleisti:
                         ispejimai.append("Įtartinas Neto")
 
                     dublikatas = any(
-                        (nr and e["Važtaraštis"] == nr)
+                        (nr and e["Svėrimo Nr."] == nr)
                         or (
                             data
                             and laikas
@@ -142,21 +228,30 @@ if paleisti:
 
                     st.session_state.duomenys.append({
                         "Failas": failas.name,
+                        "Svėrimo Nr.": nr,
                         "Data": data,
                         "Laikas": laikas,
-                        "Važtaraštis": nr,
                         "Auto Nr.": auto,
+                        "Vežėjas": vezejas,
+                        "Objektas": vieta,
                         "Mišinys": misinys,
-                        "Bruto (t)": bruto,
                         "Tara (t)": tara,
+                        "Bruto (t)": bruto,
                         "Neto (t)": neto,
+                        "Prastova / Pastabos": pastabos,
                         "Patikra": ", ".join(ispejimai) if ispejimai else "OK",
                     })
                     st.session_state.apdoroti_failai.add(failas.name)
+                    sekmingi += 1
                 except Exception as klaida:
                     st.error(f"Nepavyko nuskaityti failo {failas.name}: {klaida}")
+
+                progresas.progress((i + 1) / len(nauji_failai))
+
             progresas.empty()
-            st.success("Nuskaitymas baigtas!")
+            trukme = round(time.time() - bendras_startas, 1)
+            if sekmingi > 0:
+                st.success(f"Sėkmingai nuskaityta čekių: {sekmingi} iš {len(nauji_failai)} (per {trukme} s)")
 
 # --- Suvestinė, redaguojama lentelė ir Excel ---
 if st.session_state.duomenys:
@@ -169,7 +264,8 @@ if st.session_state.duomenys:
         use_container_width=True,
     )
 
-    viso_neto = float(pd.to_numeric(redaguota_df["Neto (t)"], errors="coerce").fillna(0).sum())
+    neto_serija = pd.to_numeric(redaguota_df["Neto (t)"], errors="coerce").fillna(0)
+    viso_neto = float(neto_serija.sum())
     reisu_sk = len(redaguota_df)
     vidutinis = viso_neto / reisu_sk if reisu_sk > 0 else 0.0
 
@@ -185,8 +281,10 @@ if st.session_state.duomenys:
 
     if "Mišinys" in redaguota_df.columns and redaguota_df["Mišinys"].astype(str).str.strip().any():
         st.subheader("Kiekiai pagal asfalto mišinį")
+        temp_df = redaguota_df.copy()
+        temp_df["Neto (t)"] = neto_serija
         pagal_misini = (
-            redaguota_df.groupby("Mišinys", dropna=False)["Neto (t)"]
+            temp_df.groupby("Mišinys", dropna=False)["Neto (t)"]
             .agg(Reisai="count", Viso_t="sum")
             .reset_index()
         )
