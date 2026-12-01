@@ -29,7 +29,11 @@ with st.sidebar:
 
     if not api_key:
         st.divider()
-        api_key = st.text_input("Gemini API raktas", type="password", help="Įvesk raktą arba išsaugok jį Streamlit Secrets nustatymuose.")
+        api_key = st.text_input(
+            "Gemini API raktas",
+            type="password",
+            help="Įvesk raktą arba išsaugok jį Streamlit Secrets nustatymuose.",
+        )
 
     st.divider()
     st.markdown("**Projekto komanda:**\n- Artūras Baltuška\n- *(čia vėliau įrašysim kitus narius)*")
@@ -97,4 +101,106 @@ if paleisti:
             st.info("Visi šie failai jau nuskaityti.")
         else:
             progresas = st.progress(0, text="Pradedamas nuskaitymas...")
-            for i, failas in enumerate(nauji_fail
+            for i, failas in enumerate(nauji_failai):
+                progresas.progress(
+                    (i + 1) / len(nauji_failai),
+                    text=f"Skaitomas čekis: {failas.name} ({i + 1}/{len(nauji_failai)})",
+                )
+                try:
+                    img = Image.open(failas).convert("RGB")
+                    d = nuskaityti_ceki(img, api_key)
+
+                    bruto = round(float(d.get("bruto_t") or 0.0), 3)
+                    tara = round(float(d.get("tara_t") or 0.0), 3)
+                    neto = round(float(d.get("neto_t") or 0.0), 3)
+                    nr = str(d.get("vaztarastis_nr") or "").strip()
+                    data = str(d.get("data") or "").strip()
+                    laikas = str(d.get("laikas") or "").strip()
+                    auto = str(d.get("auto_nr") or "").strip().upper()
+                    misinys = str(d.get("misinys") or "").strip()
+
+                    ispejimai = []
+                    if bruto > 0 and tara > 0 and abs((bruto - tara) - neto) > 0.05:
+                        ispejimai.append("Nesutampa Bruto-Tara")
+                    if neto <= 0 or neto > 40:
+                        ispejimai.append("Įtartinas Neto")
+
+                    dublikatas = any(
+                        (nr and e["Važtaraštis"] == nr)
+                        or (
+                            data
+                            and laikas
+                            and auto
+                            and e["Data"] == data
+                            and e["Laikas"] == laikas
+                            and e["Auto Nr."] == auto
+                        )
+                        for e in st.session_state.duomenys
+                    )
+                    if dublikatas:
+                        ispejimai.append("Galimas dublikatas")
+
+                    st.session_state.duomenys.append({
+                        "Failas": failas.name,
+                        "Data": data,
+                        "Laikas": laikas,
+                        "Važtaraštis": nr,
+                        "Auto Nr.": auto,
+                        "Mišinys": misinys,
+                        "Bruto (t)": bruto,
+                        "Tara (t)": tara,
+                        "Neto (t)": neto,
+                        "Patikra": ", ".join(ispejimai) if ispejimai else "OK",
+                    })
+                    st.session_state.apdoroti_failai.add(failas.name)
+                except Exception as klaida:
+                    st.error(f"Nepavyko nuskaityti failo {failas.name}: {klaida}")
+            progresas.empty()
+            st.success("Nuskaitymas baigtas!")
+
+# --- Suvestinė, redaguojama lentelė ir Excel ---
+if st.session_state.duomenys:
+    df = pd.DataFrame(st.session_state.duomenys)
+
+    st.subheader("Dienos suvestinė (duomenis lentelėje gali koreguoti tiesiogiai)")
+    redaguota_df = st.data_editor(
+        df,
+        num_rows="dynamic",
+        use_container_width=True,
+    )
+
+    viso_neto = float(pd.to_numeric(redaguota_df["Neto (t)"], errors="coerce").fillna(0).sum())
+    reisu_sk = len(redaguota_df)
+    vidutinis = viso_neto / reisu_sk if reisu_sk > 0 else 0.0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Viso atvežta (Neto)", f"{viso_neto:.2f} t")
+    m2.metric("Reisų skaičius", f"{reisu_sk}")
+    m3.metric("Vidutinis krovinys", f"{vidutinis:.2f} t")
+    if dienos_planas > 0:
+        likutis = dienos_planas - viso_neto
+        m4.metric("Likutis iki plano", f"{likutis:.2f} t")
+    else:
+        m4.metric("Dienos planas", "Neįvestas")
+
+    if "Mišinys" in redaguota_df.columns and redaguota_df["Mišinys"].astype(str).str.strip().any():
+        st.subheader("Kiekiai pagal asfalto mišinį")
+        pagal_misini = (
+            redaguota_df.groupby("Mišinys", dropna=False)["Neto (t)"]
+            .agg(Reisai="count", Viso_t="sum")
+            .reset_index()
+        )
+        st.dataframe(pagal_misini, use_container_width=True, hide_index=True)
+
+    buferis = io.BytesIO()
+    with pd.ExcelWriter(buferis, engine="openpyxl") as writer:
+        redaguota_df.to_excel(writer, index=False, sheet_name="Vaztarasciai")
+    failo_pav = f"asfalto_suvestine_{objektas.replace(' ', '_')}.xlsx" if objektas else "asfalto_suvestine.xlsx"
+
+    st.download_button(
+        label="📥 Atsisiųsti Excel suvestinę (.xlsx)",
+        data=buferis.getvalue(),
+        file_name=failo_pav,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
