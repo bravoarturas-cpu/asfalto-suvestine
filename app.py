@@ -5,7 +5,7 @@ import time
 import altair as alt
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 from google import genai
 from google.genai import types
 
@@ -14,6 +14,22 @@ st.set_page_config(
     page_icon="🛣️",
     layout="wide",
 )
+
+STULPELIAI = [
+    "Failas",
+    "Svėrimo Nr.",
+    "Data",
+    "Laikas",
+    "Auto Nr.",
+    "Vežėjas",
+    "Objektas",
+    "Mišinys",
+    "Tara (t)",
+    "Bruto (t)",
+    "Neto (t)",
+    "Prastova / Pastabos",
+    "Patikra",
+]
 
 # --- Frezuoto ir duobėto asfalto grafinis dizainas (CSS + inline SVG) ---
 st.markdown(
@@ -61,13 +77,27 @@ st.markdown(
         border: 1px solid #475569 !important;
     }
 
+    [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {
+        background-color: #272D37 !important;
+        border: 1px dashed #64748B !important;
+    }
+
+    [data-testid="stSidebar"] button {
+        background-color: #334155 !important;
+        border: 1px solid #475569 !important;
+        color: #FFFFFF !important;
+    }
+
+    [data-testid="stSidebar"] button:hover {
+        background-color: #475569 !important;
+    }
+
     /* Viršutinė antraštė: nufrezuota kelio danga su išfrezuotos duobės kontūru ir geltona kelio juosta */
     .asphalt-banner {
         position: relative;
         overflow: hidden;
         background-color: #181C22;
         background-image:
-            /* Frezos būgno dantų rėžiai */
             repeating-linear-gradient(
                 -8deg,
                 rgba(255, 255, 255, 0.035) 0px,
@@ -75,7 +105,6 @@ st.markdown(
                 rgba(0, 0, 0, 0.35) 1.5px,
                 rgba(0, 0, 0, 0.35) 6px
             ),
-            /* Smulkus mineralinės skaldos grūdėtumas */
             radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 0),
             radial-gradient(rgba(148, 163, 184, 0.05) 1px, transparent 0);
         background-size: 100% 100%, 14px 14px, 21px 21px;
@@ -89,7 +118,6 @@ st.markdown(
         box-shadow: 0 10px 24px rgba(15, 23, 42, 0.22);
     }
 
-    /* Stilizuota išfrezuota duobė antraštės dešinėje */
     .pothole-art {
         position: absolute;
         right: -15px;
@@ -157,7 +185,6 @@ st.markdown(
         background-color: #B45309 !important;
     }
 
-    /* Kelio ženklinimo punktyrinis skirtukas */
     .road-divider {
         border: none;
         border-top: 3px dashed #94A3B8;
@@ -172,13 +199,10 @@ st.markdown(
     """
     <div class="asphalt-banner">
         <svg class="pothole-art" viewBox="0 0 260 155" xmlns="http://www.w3.org/2000/svg">
-            <!-- Išorinis frezos išėmos kontūras -->
             <path d="M45,25 Q95,8 155,18 T242,48 Q252,95 215,128 T110,142 Q42,130 28,85 T45,25 Z"
                   fill="#262B34" stroke="#475569" stroke-width="2" stroke-dasharray="6,4"/>
-            <!-- Giliau išfrezuotos duobės sluoksnis -->
             <path d="M72,42 Q115,28 162,38 T215,65 Q218,98 185,115 T112,120 Q68,108 62,78 T72,42 Z"
                   fill="#12151A" stroke="#334155" stroke-width="1.5"/>
-            <!-- Duobės dugno skaldos taškeliai -->
             <circle cx="115" cy="72" r="2.5" fill="#475569"/>
             <circle cx="142" cy="64" r="3" fill="#334155"/>
             <circle cx="168" cy="82" r="2" fill="#475569"/>
@@ -193,11 +217,127 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# --- Sesijos atmintis ---
+if "duomenys" not in st.session_state:
+    st.session_state.duomenys = []
+if "apdoroti_failai" not in st.session_state:
+    st.session_state.apdoroti_failai = set()
+if "pranesimas" not in st.session_state:
+    st.session_state.pranesimas = ""
+
+
+def normalizuoti_data(tekstas) -> str:
+    t = str(tekstas or "").strip()
+    if t.lower() in ("nan", "nat", "none"):
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}\s+00:00:00$", t):
+        return t.split(" ")[0]
+    m = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", t)
+    if m:
+        d, men, metai = m.groups()
+        return f"{metai}-{int(men):02d}-{int(d):02d}"
+    return t
+
+
+def isvalyti_teksta(reiksme) -> str:
+    if pd.isna(reiksme):
+        return ""
+    t = str(reiksme).strip()
+    return "" if t.lower() in ("nan", "none", "nat") else t
+
+
+def ikelti_is_excel(xlsx_failas) -> tuple[int, int]:
+    try:
+        df_xlsx = pd.read_excel(xlsx_failas, sheet_name="Vaztarasciai")
+    except Exception:
+        xlsx_failas.seek(0)
+        df_xlsx = pd.read_excel(xlsx_failas, sheet_name=0)
+
+    if df_xlsx.empty:
+        return 0, 0
+
+    for stulp in STULPELIAI:
+        if stulp not in df_xlsx.columns:
+            df_xlsx[stulp] = 0.0 if "(t)" in stulp else ""
+
+    prideta = 0
+    praleista = 0
+
+    for _, eil in df_xlsx.iterrows():
+        failo_pav = isvalyti_teksta(eil.get("Failas", ""))
+        nr = isvalyti_teksta(eil.get("Svėrimo Nr.", ""))
+        auto = isvalyti_teksta(eil.get("Auto Nr.", "")).upper()
+
+        # Atmetame apatinę "VISO:" sumos eilutę ir tuščias eilutes
+        if failo_pav.upper().startswith("VISO"):
+            continue
+        if not failo_pav and not nr and not auto:
+            continue
+
+        tara = round(float(pd.to_numeric(eil.get("Tara (t)", 0), errors="coerce") or 0.0), 3)
+        bruto = round(float(pd.to_numeric(eil.get("Bruto (t)", 0), errors="coerce") or 0.0), 3)
+        neto = round(float(pd.to_numeric(eil.get("Neto (t)", 0), errors="coerce") or 0.0), 3)
+        data = normalizuoti_data(eil.get("Data", ""))
+        laikas = isvalyti_teksta(eil.get("Laikas", ""))
+
+        jau_yra = any(
+            (nr and e["Svėrimo Nr."] == nr)
+            or (failo_pav and e["Failas"] == failo_pav and e["Neto (t)"] == neto)
+            for e in st.session_state.duomenys
+        )
+        if jau_yra:
+            praleista += 1
+            continue
+
+        st.session_state.duomenys.append({
+            "Failas": failo_pav or f"excel_irasas_{len(st.session_state.duomenys) + 1}",
+            "Svėrimo Nr.": nr,
+            "Data": data,
+            "Laikas": laikas,
+            "Auto Nr.": auto,
+            "Vežėjas": isvalyti_teksta(eil.get("Vežėjas", "")),
+            "Objektas": isvalyti_teksta(eil.get("Objektas", "")),
+            "Mišinys": isvalyti_teksta(eil.get("Mišinys", "")),
+            "Tara (t)": tara,
+            "Bruto (t)": bruto,
+            "Neto (t)": neto,
+            "Prastova / Pastabos": isvalyti_teksta(eil.get("Prastova / Pastabos", "")),
+            "Patikra": isvalyti_teksta(eil.get("Patikra", "")) or "✅ OK",
+        })
+        if failo_pav:
+            st.session_state.apdoroti_failai.add(failo_pav)
+        prideta += 1
+
+    return prideta, praleista
+
+
 # --- Šoninė juosta ---
 with st.sidebar:
     st.header("⚙️ Objekto nustatymai")
     objektas = st.text_input("Objekto pavadinimas", placeholder="Pvz., Vyžuonų g., Utena")
     dienos_planas = st.number_input("Dienos planas (t)", min_value=0.0, value=0.0, step=10.0)
+
+    with st.expander("📂 Pratęsti pamainą (.xlsx)"):
+        st.caption("Įkelk anksčiau atsisiųstą Excel failą – programa atkurs įrašus ir leis pridėti naujus čekius.")
+        excel_failas = st.file_uploader(
+            "Pasirink .xlsx suvestinę",
+            type=["xlsx"],
+            key="excel_pamainos_tesimas",
+        )
+        if excel_failas is not None:
+            if st.button("📥 Užkrauti į suvestinę", use_container_width=True):
+                try:
+                    prideta, praleista = ikelti_is_excel(excel_failas)
+                    if prideta > 0:
+                        papild = f" (praleista dublikatų: {praleista})" if praleista else ""
+                        st.session_state.pranesimas = f"Atkurta pamainos įrašų iš Excel: {prideta}{papild}."
+                    elif praleista > 0:
+                        st.session_state.pranesimas = "Visi šio Excel failo įrašai jau yra dabartinėje suvestinėje."
+                    else:
+                        st.session_state.pranesimas = "Excel faile tinkamų įrašų nerasta."
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Nepavyko perskaityti Excel failo: {e}")
 
     api_key = ""
     try:
@@ -220,29 +360,28 @@ with st.sidebar:
     st.divider()
     st.markdown("**🎓 Projekto komanda:**\n- Artūras Baltuška\n- *(vieta kitiems komandos nariams)*")
 
-# --- Sesijos atmintis ---
-if "duomenys" not in st.session_state:
-    st.session_state.duomenys = []
-if "apdoroti_failai" not in st.session_state:
-    st.session_state.apdoroti_failai = set()
 
-
-def normalizuoti_data(tekstas: str) -> str:
-    t = (tekstas or "").strip()
-    m = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", t)
-    if m:
-        d, men, metai = m.groups()
-        return f"{metai}-{int(men):02d}-{int(d):02d}"
-    return t
-
-
-def paruosti_nuotrauka(failas) -> bytes:
+def apdoroti_paveiksleli(failas, blunkus_rezimas: bool = False) -> Image.Image:
     failas.seek(0)
     img = Image.open(failas)
     img = ImageOps.exif_transpose(img).convert("RGB")
-    img.thumbnail((1800, 1800))
+    maks_dydis = (2000, 2000) if blunkus_rezimas else (1800, 1800)
+    img.thumbnail(maks_dydis)
+
+    if blunkus_rezimas:
+        # Ištraukiame kontrastą ir prigesiname peršviestą baltą termopopierių, išlaikant spalvas (pvz., mėlyną tušinuką)
+        img = ImageOps.autocontrast(img, cutoff=1)
+        img = ImageEnhance.Brightness(img).enhance(0.92)
+        img = ImageEnhance.Contrast(img).enhance(1.55)
+        img = ImageEnhance.Sharpness(img).enhance(2.0)
+
+    return img
+
+
+def paruosti_nuotrauka(failas, blunkus_rezimas: bool = False) -> bytes:
+    img = apdoroti_paveiksleli(failas, blunkus_rezimas=blunkus_rezimas)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=88)
+    img.save(buf, format="JPEG", quality=92 if blunkus_rezimas else 88)
     return buf.getvalue()
 
 
@@ -280,19 +419,24 @@ def iskviesti_modeli(client, nuotraukos_dalis, uzklausa: str, modelis: str) -> s
     raise paskutine_klaida
 
 
-def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str) -> dict:
+def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str, blunkus_rezimas: bool = False) -> dict:
     client = genai.Client(
         api_key=raktas,
         http_options=types.HttpOptions(timeout=35_000),
     )
-    uzklausa = """
+    papildoma_pastaba = (
+        "\n    - Čekis gali būti išblukęs, peršviestas arba su šešėliais – atidžiai patikrink skaitmenis (ypač 3/8, 5/6, 1/7) ir pasitikrink, ar Bruto - Tara = Neto."
+        if blunkus_rezimas
+        else ""
+    )
+    uzklausa = f"""
     Iš šios lietuviško asfalto svėrimo čekio nuotraukos ištrauk tikslius duomenis.
     Taisyklės:
     - Jei mišinio pavadinimas nukeltas į kitą eilutę (pvz., "50/7" ir kitoje eilutėje "0"), sujunk į vientisą tekstą ("AC 11 AN B 50/70").
     - Jei parašyta "Sverimas 1" ir "Sverimas 2", didesnis svoris yra "bruto_t", mažesnis – "tara_t".
     - Svorius iš kg paversk į tonas (padalink iš 1000).
     - Datą iš "Sverimas 2" visada pateik formatu YYYY-MM-DD (pvz., jei parašyta 10/6/2026, tai reiškia 2026-06-10).
-    - Jei ant čekio yra ranka rašytų pastabų (pvz., apie prastovą), nurašyk jas į "pastabos".
+    - Jei ant čekio yra ranka rašytų pastabų (pvz., apie prastovą), nurašyk jas į "pastabos".{papildoma_pastaba}
 
     Grąžink TIK JSON objektą su raktais:
     - "vaztarastis_nr": svėrimo ar važtaraščio numeris (tekstas; jei nėra, "")
@@ -454,6 +598,10 @@ def sugeneruoti_excel(df_pagrindinis: pd.DataFrame, neto_serija: pd.Series) -> b
     return buferis.getvalue()
 
 
+if st.session_state.pranesimas:
+    st.success(st.session_state.pranesimas)
+    st.session_state.pranesimas = ""
+
 # --- Pagrindiniai skirtukai ---
 tab1, tab2, tab3 = st.tabs([
     "📋 Čekių nuskaitymas ir suvestinė",
@@ -468,7 +616,15 @@ with tab1:
         accept_multiple_files=True,
     )
 
-    naudoti_kamera = st.toggle("📷 Fotografuoti čekį tiesiogiai įrenginio kamera")
+    t_col1, t_col2 = st.columns(2)
+    with t_col1:
+        naudoti_kamera = st.toggle("📷 Fotografuoti čekį tiesiogiai įrenginio kamera")
+    with t_col2:
+        blunkus_rezimas = st.toggle(
+            "🔍 Blunkaus / peršviesto čekio režimas",
+            help="Paryškina išblukusį termopopieriaus šriftą ir padidina kontrastą prieš nuskaitymą.",
+        )
+
     kameros_nuotrauka = None
     if naudoti_kamera:
         kameros_nuotrauka = st.camera_input("Nufotografuok svėrimo čekį")
@@ -478,11 +634,16 @@ with tab1:
         visi_ikelti.append(kameros_nuotrauka)
 
     if visi_ikelti:
-        with st.expander(f"🖼️ Peržiūrėti įkeltas nuotraukas ({len(visi_ikelti)} vnt.)"):
+        perziuros_antraste = (
+            f"🖼️ Peržiūrėti įkeltas nuotraukas ({len(visi_ikelti)} vnt. – įjungtas paryškinimo filtras)"
+            if blunkus_rezimas
+            else f"🖼️ Peržiūrėti įkeltas nuotraukas ({len(visi_ikelti)} vnt.)"
+        )
+        with st.expander(perziuros_antraste):
             stulpeliai = st.columns(min(len(visi_ikelti), 4))
             for idx, f in enumerate(visi_ikelti):
-                f.seek(0)
-                stulpeliai[idx % 4].image(f, caption=f.name, use_container_width=True)
+                perziuros_img = apdoroti_paveiksleli(f, blunkus_rezimas=blunkus_rezimas)
+                stulpeliai[idx % 4].image(perziuros_img, caption=f.name, use_container_width=True)
 
     c1, c2, c3 = st.columns([2, 1.2, 1])
     with c1:
@@ -517,8 +678,8 @@ with tab1:
                         text=f"Skaitomas čekis: {failas.name} ({i + 1}/{len(nauji_failai)})...",
                     )
                     try:
-                        img_bytes = paruosti_nuotrauka(failas)
-                        d = nuskaityti_ceki(img_bytes, api_key, modelio_pav)
+                        img_bytes = paruosti_nuotrauka(failas, blunkus_rezimas=blunkus_rezimas)
+                        d = nuskaityti_ceki(img_bytes, api_key, modelio_pav, blunkus_rezimas=blunkus_rezimas)
 
                         bruto = round(float(d.get("bruto_t") or 0.0), 3)
                         tara = round(float(d.get("tara_t") or 0.0), 3)
@@ -646,7 +807,7 @@ with tab1:
             use_container_width=True,
         )
     else:
-        st.info("Įkelk čekių nuotraukas viršuje arba paspausk **🧪 Demo pavyzdžiai**, kad pamatytum suvestinę ir grafikus.")
+        st.info("Įkelk čekių nuotraukas viršuje, atkurk pamainą iš .xlsx šoninėje juostoje arba paspausk **🧪 Demo pavyzdžiai**.")
 
 with tab2:
     if not st.session_state.duomenys:
@@ -725,9 +886,9 @@ with tab3:
 
         ### 2. Kaip veikia sistema
         1. **Duomenų surinkimas:** Nuotraukos įkeliamos arba nufotografuojamos tiesiai telefonu objekte (`Streamlit` sąsaja).
-        2. **Vaizdo optimizavimas:** `Pillow` biblioteka ištiesina nuotraukos orientaciją (EXIF) ir sumažina raišką iki optimalios greitam perdavimui.
+        2. **Vaizdo optimizavimas:** `Pillow` biblioteka ištiesina nuotraukos orientaciją (EXIF), o blunkaus čekio režime automatiškai padidina kontrastą ir šrifto ryškumą.
         3. **Dirbtinio intelekto atpažinimas:** Multimodalinis `Gemini Flash` modelis ištraukia struktūrizuotus JSON duomenis, sujungia į kitas eilutes nukeltus mišinių pavadinimus ir perskaito **rankraštines prastovų pastabas**.
-        4. **Automatinė kontrolė:** Sistema tikrina svorių balansą ($Bruto - Tara = Neto$) ir įspėja apie galimus čekio dublikatus.
+        4. **Automatinė kontrolė ir tęstinumas:** Sistema tikrina svorių balansą ($Bruto - Tara = Neto$), įspėja apie dublikatus ir leidžia bet kada pratęsti pamainą įkeliant anksčiau išsaugotą `.xlsx` failą.
         5. **Analitika ir eksportas:** Duomenys atvaizduojami grafikuose ir eksportuojami į kelių lapų `.xlsx` ataskaitą apskaitai.
         """
     )
