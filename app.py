@@ -61,7 +61,7 @@ def nuskaityti_ceki(nuotrauka: Image.Image, raktas: str) -> dict:
     Jei kurio nors skaičiaus nepavyksta rasti, įrašyk 0.0.
     """
     atsakas = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=[nuotrauka, uzklausa],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
