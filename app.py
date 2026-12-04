@@ -227,7 +227,7 @@ def append_records_batch(sheet_name: str, rows: list[dict]) -> bool:
     if sh is not None:
         try:
             ws = sh.worksheet(sheet_name)
-            ws.append_rows([list(r.values()) for r in rows], value_input_option="USER_ENTERED")
+            ws.append_rows([list(r.values()) for r in rows], value_input_option="RAW")
             return True
         except Exception as exc:
             st.error(f"Nepavyko įrašyti į „Google Sheets“: {exc}")
@@ -257,7 +257,7 @@ def save_object_if_new(obj_name: str) -> None:
             except gspread.WorksheetNotFound:
                 ws = sh.add_worksheet(title="Objektai", rows=200, cols=2)
                 ws.append_row(["Objektas"])
-            ws.append_row([clean], value_input_option="USER_ENTERED")
+            ws.append_row([clean], value_input_option="RAW")
         except Exception:
             pass
     else:
@@ -316,10 +316,13 @@ def parse_waybill_gemini(image_file) -> dict | None:
     Išanalizuok lietuviško kelių statybos / asfalto / skaldos važtaraščio arba svėrimo kvito nuotrauką ir grąžink TIK validų JSON.
     SVARBU:
     1) Kiekį imk TIK NETO (grynąjį krovinio svorį, NE bruto ir NE tarą). Jei svoris kilogramais (pvz. 27380 kg), paversk į tonas (27.38) ir nurodyk vnt "t".
-    2) Datą paversk į ISO formatą "YYYY-MM-DD" (atkreipk dėmesį, kad svėrimo kvituose data dažnai būna amerikietišku formatu MM/DD/YYYY, pvz. 11/26/2026 -> 2026-11-26).
+    2) Datą paversk į ISO formatą "YYYY-MM-DD" (svėrimo kvituose data dažnai būna MM/DD/YYYY, pvz. 11/26/2026 -> 2026-11-26).
+    3) Laiką imk galutinio (antrojo) svėrimo, formatu "HH:MM" (pvz. "08:46").
+    4) Jei produkto pavadinimas ar bitumo markė nukelta į kitą eilutę (pvz. "B 70/1" ir kitoje eilutėje "00"), sujunk į "B 70/100".
     Struktūra:
     {{
       "data": "YYYY-MM-DD (jei matosi kvite, kitaip '')",
+      "laikas": "HH:MM (galutinio svėrimo laikas, jei matosi, kitaip '')",
       "nr": "važtaraščio arba svėrimo numeris (jei matosi, kitaip '')",
       "medziaga": "medžiagos pavadinimas ar mišinio markė, pvz. AC 16 PD B 70/100, Skalda 0/32 (jei matosi, kitaip '')",
       "kiekis": 0.0,
@@ -454,7 +457,7 @@ if st.session_state.page == "home":
             v_sum = pd.to_numeric(v_today["Kiekis"], errors="coerce").fillna(0).sum()
             st.caption(f"Atvežta šiandien pagal važtaraščius: **{v_sum:.2f}** (bendras kiekis)")
 
-# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS (KELIŲ NUOTRAUKŲ ĮKĖLIMAS + DATA + DUBLIKATAI) ---
+# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS ---
 elif st.session_state.page == "vaztarasciai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -486,6 +489,7 @@ elif st.session_state.page == "vaztarasciai":
             prog = st.progress(0)
             new_ids = []
             first_obj = ""
+            fallback_time = now_lt().strftime("%H:%M")
             for i, f in enumerate(uploaded_files):
                 parsed = parse_waybill_gemini(f)
                 prog.progress((i + 1) / len(uploaded_files))
@@ -497,6 +501,7 @@ elif st.session_state.page == "vaztarasciai":
                         first_obj = str(parsed["objektas"]).strip()
 
                     st.session_state[f"vaz_date_{rid}"] = parse_iso_date(parsed.get("data", ""), today_date)
+                    st.session_state[f"vaz_time_{rid}"] = str(parsed.get("laikas", "")).strip() or fallback_time
                     st.session_state[f"vaz_nr_{rid}"] = str(parsed.get("nr", "")).strip()
                     st.session_state[f"vaz_mat_{rid}"] = str(parsed.get("medziaga", "")).strip()
                     try:
@@ -529,7 +534,6 @@ elif st.session_state.page == "vaztarasciai":
     with st.container(border=True):
         objektas = object_selector("vaz", objects_list)
 
-    # Surenkam jau esamus (Data, Vaztarascio_nr) iš Google Sheets
     existing_pairs = set()
     if not df_v.empty and {"Data", "Vaztarascio_nr"}.issubset(df_v.columns):
         for _, r in df_v.iterrows():
@@ -543,6 +547,11 @@ elif st.session_state.page == "vaztarasciai":
     has_unconfirmed_dup = False
 
     for idx, rid in enumerate(st.session_state.vaz_rows):
+        if f"vaz_date_{rid}" not in st.session_state:
+            st.session_state[f"vaz_date_{rid}"] = today_date
+        if f"vaz_time_{rid}" not in st.session_state:
+            st.session_state[f"vaz_time_{rid}"] = now_lt().strftime("%H:%M")
+
         with st.container(border=True):
             h_col, del_col = st.columns([5, 1])
             h_col.markdown(f"**Važtaraštis #{idx + 1}**")
@@ -551,8 +560,9 @@ elif st.session_state.page == "vaztarasciai":
                     st.session_state.vaz_rows.remove(rid)
                     st.rerun()
 
-            d_col, nr_col = st.columns(2)
-            row_date = d_col.date_input("Data", value=today_date, key=f"vaz_date_{rid}")
+            d_col, t_col, nr_col = st.columns([2, 1.3, 2])
+            row_date = d_col.date_input("Data", key=f"vaz_date_{rid}")
+            row_time = t_col.text_input("Laikas", key=f"vaz_time_{rid}")
             nr = nr_col.text_input("Važtaraščio Nr.", key=f"vaz_nr_{rid}")
             medziaga = st.text_input("Medžiaga", placeholder="Pvz., AC 16 PD B 70/100", key=f"vaz_mat_{rid}")
             c1, c2 = st.columns(2)
@@ -581,6 +591,7 @@ elif st.session_state.page == "vaztarasciai":
             collected_vaz.append(
                 {
                     "Data": row_date_str,
+                    "Laikas": row_time.strip() or now_lt().strftime("%H:%M"),
                     "Vaztarascio_nr": nr_clean,
                     "Medziaga": medziaga.strip(),
                     "Kiekis": kiekis,
@@ -603,11 +614,10 @@ elif st.session_state.page == "vaztarasciai":
             st.warning("Įvesk bent vieną važtaraštį su kiekiu didesniu nei 0.")
         else:
             save_object_if_new(objektas)
-            now_time = now_lt().strftime("%H:%M")
             rows_to_save = [
                 {
                     "Data": r["Data"],
-                    "Laikas": now_time,
+                    "Laikas": r["Laikas"],
                     "Objektas": objektas,
                     "Vaztarascio_nr": r["Vaztarascio_nr"],
                     "Medziaga": r["Medziaga"],
