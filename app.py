@@ -212,6 +212,10 @@ def init_state() -> None:
         st.session_state.mat_row_counter = 1
     if "mat_rows" not in st.session_state:
         st.session_state.mat_rows = [1]
+    if "mat_obj_input" not in st.session_state:
+        st.session_state.mat_obj_input = ""
+    if "mat_audio_key" not in st.session_state:
+        st.session_state.mat_audio_key = 0
     if "flash_msg" not in st.session_state:
         st.session_state.flash_msg = ""
 
@@ -323,6 +327,56 @@ def parse_works_from_audio(audio_file) -> dict | None:
     }}
     Jei pasakyta 'kvadratų' ar 'kvadratinių metrų' -> vnt: 'm²'.
     Jei 'kubų' -> 'm³'. Jei 'tonų' -> 't'. Jei 'metrų' -> 'm'. Jei 'vienetų' -> 'vnt.'. Jei 'valandų' -> 'val.'.
+    """
+
+    try:
+        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+        audio_bytes = audio_file.getvalue()
+        mime_type = getattr(audio_file, "type", None) or "audio/wav"
+
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
+        )
+        raw_text = (response.text or "").strip()
+        raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
+        return json.loads(raw_text)
+    except Exception as exc:
+        st.error(f"Nepavyko atpažinti balso įrašo: {exc}")
+        return None
+
+
+def parse_materials_from_audio(audio_file) -> dict | None:
+    if genai is None or types is None:
+        st.error("Trūksta `google-genai` bibliotekos (`requirements.txt`).")
+        return None
+    if "GEMINI_API_KEY" not in st.secrets:
+        st.error("Nerastas `GEMINI_API_KEY` raktas Streamlit Secrets nustatymuose.")
+        return None
+
+    prompt = f"""
+    Išklausyk lietuvišką kelių darbų vadovo balso įrašą apie sunaudotas medžiagas ir grąžink TIK validų JSON.
+    Struktūra:
+    {{
+      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip tuščia eilutė)",
+      "medziagos": [
+        {{
+          "medziaga": "pasirink tiksliai vieną iš sąrašo {MEDZIAGU_SARASAS}, arba jei netinka – 'Kita medžiaga'",
+          "kita_pavadinimas": "jei medziaga yra 'Kita medžiaga', įrašyk trumpą pavadinimą, kitaip ''",
+          "kiekis": 0.0,
+          "vnt": "tiksliai vienas iš {VNT_SARASAS}",
+          "pastaba": "trumpa detalė, jei paminėta, kitaip ''"
+        }}
+      ]
+    }}
+    Jei pasakyta 'tonų' -> vnt: 't'. Jei 'kubų' -> 'm³'. Jei 'kvadratų' -> 'm²'.
+    Jei 'vienetų' -> 'vnt.'. Jei 'litrų' -> 'l'. Jei 'kilogramų' -> 'kg'.
     """
 
     try:
@@ -470,7 +524,6 @@ elif st.session_state.page == "darbai":
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
 
-    # Balso įvedimo blokas
     with st.container(border=True):
         st.markdown("**🎙️ Diktuoti atliktus darbus balsu**")
         audio_val = st.audio_input(
@@ -519,7 +572,7 @@ elif st.session_state.page == "darbai":
                     else:
                         st.warning("Įraše nepavyko atpažinti konkrečių darbų – pabandyk pasakyti aiškiau.")
 
-            if col_clr.button("🗑️ Ištrinti", use_container_width=True):
+            if col_clr.button("🗑️ Ištrinti", key="clr_work_audio", use_container_width=True):
                 st.session_state.work_audio_key += 1
                 st.rerun()
 
@@ -597,7 +650,7 @@ elif st.session_state.page == "darbai":
             st.markdown("**Paskutiniai atlikti darbai**")
             st.dataframe(df_d.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 3. SUNAUDOTOS MEDŽIAGOS (DINAMINĖS EILUTĖS SU DATA) ---
+# --- 3. SUNAUDOTOS MEDŽIAGOS (SU BALSO ĮVEDIMU + IŠTRYNIMU) ---
 elif st.session_state.page == "medziagos":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -609,9 +662,65 @@ elif st.session_state.page == "medziagos":
         st.session_state.flash_msg = ""
 
     with st.container(border=True):
+        st.markdown("**🎙️ Diktuoti sunaudotas medžiagas balsu**")
+        mat_audio_val = st.audio_input(
+            "Paspausk mikrofoną ir pasakyk, kokios medžiagos sunaudotos",
+            key=f"mat_audio_{st.session_state.mat_audio_key}",
+        )
+        if mat_audio_val is not None:
+            col_rec, col_clr = st.columns([3, 1])
+            if col_rec.button("✨ Atpažinti ir užpildyti", key="rec_mat_audio", use_container_width=True):
+                with st.spinner("Analizuojamas balso įrašas..."):
+                    parsed = parse_materials_from_audio(mat_audio_val)
+                if parsed:
+                    if parsed.get("objektas"):
+                        st.session_state.mat_obj_input = str(parsed["objektas"]).strip()
+                    medz_list = parsed.get("medziagos") or []
+                    if medz_list:
+                        new_ids = []
+                        for item in medz_list:
+                            st.session_state.mat_row_counter += 1
+                            rid = st.session_state.mat_row_counter
+                            new_ids.append(rid)
+
+                            m_tipas = item.get("medziaga", "Kita medžiaga")
+                            if m_tipas not in MEDZIAGU_SARASAS:
+                                st.session_state[f"mat_sel_{rid}"] = "Kita medžiaga"
+                                st.session_state[f"mat_custom_{rid}"] = str(m_tipas)
+                            else:
+                                st.session_state[f"mat_sel_{rid}"] = m_tipas
+                                if m_tipas == "Kita medžiaga":
+                                    st.session_state[f"mat_custom_{rid}"] = str(item.get("kita_pavadinimas", ""))
+
+                            try:
+                                qty_f = float(item.get("kiekis", 0.0))
+                            except (TypeError, ValueError):
+                                qty_f = 0.0
+                            st.session_state[f"mat_qty_{rid}"] = max(0.0, qty_f)
+
+                            v_unit = item.get("vnt", "t")
+                            st.session_state[f"mat_unit_{rid}"] = v_unit if v_unit in VNT_SARASAS else "t"
+                            st.session_state[f"mat_note_{rid}"] = str(item.get("pastaba", "")).strip()
+
+                        st.session_state.mat_rows = new_ids
+                        st.session_state.mat_audio_key += 1
+                        st.session_state.flash_msg = f"Atpažinta medžiagų: {len(new_ids)}. Patikrink apačioje ir išsaugok."
+                        st.rerun()
+                    else:
+                        st.warning("Įraše nepavyko atpažinti konkrečių medžiagų – pabandyk pasakyti aiškiau.")
+
+            if col_clr.button("🗑️ Ištrinti", key="clr_mat_audio", use_container_width=True):
+                st.session_state.mat_audio_key += 1
+                st.rerun()
+
+    with st.container(border=True):
         c_date, c_obj = st.columns([1, 2])
         pasirinkta_data = c_date.date_input("Data", value=today_date, key="mat_date")
-        objektas = c_obj.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
+        objektas = c_obj.text_input(
+            "Objektas / gatvė",
+            placeholder="Pvz., Utena, Aušros g.",
+            key="mat_obj_input",
+        )
 
     collected_rows = []
     for idx, rid in enumerate(st.session_state.mat_rows):
