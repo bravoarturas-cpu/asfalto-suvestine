@@ -14,38 +14,46 @@ st.set_page_config(
 )
 
 
-def get_base64_image(image_path: str) -> str | None:
-    p = Path(image_path)
-    if not p.exists():
-        return None
-    return base64.b64encode(p.read_bytes()).decode("utf-8")
+def get_base64_image() -> str | None:
+    for name in ("OIG4 (1).jpeg", "bg_road.jpg", "assets/bg_road.jpg", "assets/OIG4 (1).jpeg"):
+        p = Path(name)
+        if p.exists():
+            return base64.b64encode(p.read_bytes()).decode("utf-8")
+    return None
 
 
-bg_b64 = get_base64_image("assets/bg_road.jpg") or get_base64_image("bg_road.jpg")
+bg_b64 = get_base64_image()
 
 if bg_b64:
-    bg_css = f"""
-    .stApp {{
+    bg_layer_css = f"""
+    html, body, [data-testid="stAppViewContainer"], [data-testid="stHeader"], .stApp {{
+        background-color: transparent !important;
+    }}
+
+    [data-testid="stAppViewContainer"]::before {{
+        content: "";
+        position: fixed;
+        inset: 0;
+        z-index: -1;
         background-image:
-            linear-gradient(180deg, rgba(14, 17, 22, 0.74) 0%, rgba(14, 17, 22, 0.86) 100%),
+            linear-gradient(180deg, rgba(12, 15, 20, 0.52) 0%, rgba(12, 15, 20, 0.68) 100%),
             url("data:image/jpeg;base64,{bg_b64}");
         background-size: cover;
         background-position: center center;
         background-repeat: no-repeat;
-        background-attachment: fixed;
     }}
     """
 else:
-    bg_css = """
-    .stApp {
-        background: linear-gradient(180deg, #12151b 0%, #191d24 100%);
+    bg_layer_css = """
+    [data-testid="stAppViewContainer"] {
+        background: linear-gradient(180deg, #12151b 0%, #191d24 100%) !important;
     }
     """
 
 st.markdown(
     f"""
     <style>
-    {bg_css}
+    {bg_layer_css}
 
     .block-container {{
         max-width: 540px;
@@ -54,8 +62,8 @@ st.markdown(
     }}
 
     div[data-testid="stVerticalBlockBorderWrapper"] {{
-        background-color: rgba(20, 24, 31, 0.84);
-        border: 1px solid rgba(255, 255, 255, 0.14);
+        background-color: rgba(18, 22, 29, 0.72) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 14px;
         padding: 0.35rem 0.5rem;
         margin-bottom: 0.75rem;
@@ -71,10 +79,6 @@ st.markdown(
     button[data-baseweb="tab"] {{
         min-height: 2.9rem;
         font-weight: 600;
-    }}
-
-    header[data-testid="stHeader"] {{
-        background: rgba(14, 17, 22, 0.65);
     }}
 
     h1, h2, h3, p, label, span, div {{
