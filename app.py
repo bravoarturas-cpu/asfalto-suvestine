@@ -75,6 +75,12 @@ def parse_iso_date(val: str, fallback: date) -> date:
         return fallback
 
 
+def normalize_nr(val: str) -> str:
+    s = str(val or "").strip().lower()
+    s = re.sub(r"^nr\.?\s*", "", s)
+    return re.sub(r"[\s\-]+", "", s)
+
+
 def get_base64_image() -> str | None:
     for name in ("OIG4 (1).jpeg", "bg_road.jpg", "assets/bg_road.jpg", "assets/OIG4 (1).jpeg"):
         p = Path(name)
@@ -216,7 +222,19 @@ def load_records(sheet_name: str) -> pd.DataFrame:
     sh = get_spreadsheet()
     if sh is not None:
         try:
-            return pd.DataFrame(sh.worksheet(sheet_name).get_all_records())
+            ws = sh.worksheet(sheet_name)
+            data = ws.get_all_records(numericise_ignore=["all"])
+            df = pd.DataFrame(data)
+            if not df.empty and "Kiekis" in df.columns:
+                df["Kiekis"] = (
+                    df["Kiekis"]
+                    .astype(str)
+                    .str.replace("\u00a0", "", regex=False)
+                    .str.replace(" ", "", regex=False)
+                    .str.replace(",", ".", regex=False)
+                )
+                df["Kiekis"] = pd.to_numeric(df["Kiekis"], errors="coerce")
+            return df
         except gspread.WorksheetNotFound:
             return pd.DataFrame()
         except Exception as exc:
@@ -248,7 +266,6 @@ def delete_sheet_rows(sheet_name: str, sheet_row_indices: list[int]) -> bool:
     if not clean_rows:
         return False
 
-    # Sujungiame gretimus eilučių numerius į intervalus (mažiau API užklausų)
     ranges = []
     start = end = clean_rows[0]
     for r in clean_rows[1:]:
@@ -326,15 +343,15 @@ def render_recent_with_delete(df: pd.DataFrame, sheet_name: str, title: str, key
         return
     with st.container(border=True):
         st.markdown(f"**{title}**")
-        st.caption("Pažymėk varneles stulpelyje „Trinti“, jei nori pašalinti klaidingas eilutes.")
+        st.caption("Pažymėk varneles stulpelyje „Pažymėti“, tada paspausk mygtuką apačioje.")
 
         tail_df = df.tail(limit).copy()
         row_map = (tail_df.index + 2).tolist()[::-1]
 
         display_df = tail_df.iloc[::-1].reset_index(drop=True)
-        display_df.insert(0, "Trinti", False)
+        display_df.insert(0, "Pažymėti", False)
 
-        disabled_cols = [c for c in display_df.columns if c != "Trinti"]
+        disabled_cols = [c for c in display_df.columns if c != "Pažymėti"]
         ed_key = f"ed_{key_prefix}_{st.session_state[f'{key_prefix}_ed_key']}"
 
         edited_df = st.data_editor(
@@ -342,11 +359,11 @@ def render_recent_with_delete(df: pd.DataFrame, sheet_name: str, title: str, key
             use_container_width=True,
             hide_index=True,
             disabled=disabled_cols,
-            column_config={"Trinti": st.column_config.CheckboxColumn("Trinti", default=False)},
+            column_config={"Pažymėti": st.column_config.CheckboxColumn("Pažymėti", default=False)},
             key=ed_key,
         )
 
-        to_delete = [row_map[i] for i, checked in enumerate(edited_df["Trinti"].tolist()) if checked]
+        to_delete = [row_map[i] for i, checked in enumerate(edited_df["Pažymėti"].tolist()) if checked]
         if to_delete:
             if st.button(
                 f"🗑️ Ištrinti pažymėtas eilutes ({len(to_delete)})",
@@ -574,9 +591,9 @@ if st.session_state.page == "home":
     df_d = load_records("Atlikti_darbai")
     df_m = load_records("Sunaudotos_medziagos")
 
-    v_today = df_v[df_v["Data"] == today_str] if not df_v.empty and "Data" in df_v.columns else pd.DataFrame()
-    d_today = df_d[df_d["Data"] == today_str] if not df_d.empty and "Data" in df_d.columns else pd.DataFrame()
-    m_today = df_m[df_m["Data"] == today_str] if not df_m.empty and "Data" in df_m.columns else pd.DataFrame()
+    v_today = df_v[df_v["Data"].astype(str) == today_str] if not df_v.empty and "Data" in df_v.columns else pd.DataFrame()
+    d_today = df_d[df_d["Data"].astype(str) == today_str] if not df_d.empty and "Data" in df_d.columns else pd.DataFrame()
+    m_today = df_m[df_m["Data"].astype(str) == today_str] if not df_m.empty and "Data" in df_m.columns else pd.DataFrame()
 
     with st.container(border=True):
         st.subheader(f"Šiandienos suvestinė ({today_str})")
@@ -671,12 +688,14 @@ elif st.session_state.page == "vaztarasciai":
     if not df_v.empty and {"Data", "Vaztarascio_nr"}.issubset(df_v.columns):
         for _, r in df_v.iterrows():
             d_val = str(r["Data"]).strip()
-            nr_val = str(r["Vaztarascio_nr"]).strip().lower()
-            if nr_val:
-                existing_pairs.add((d_val, nr_val))
+            nr_norm = normalize_nr(r["Vaztarascio_nr"])
+            if nr_norm:
+                existing_pairs.add((d_val, nr_norm))
 
     collected_vaz = []
     seen_in_batch = set()
+    dup_rids = []
+    dup_labels = []
     has_unconfirmed_dup = False
 
     for idx, rid in enumerate(st.session_state.vaz_rows):
@@ -706,10 +725,11 @@ elif st.session_state.page == "vaztarasciai":
 
             row_date_str = row_date.strftime("%Y-%m-%d")
             nr_clean = nr.strip()
-            pair_key = (row_date_str, nr_clean.lower())
+            nr_norm = normalize_nr(nr_clean)
+            pair_key = (row_date_str, nr_norm)
 
             dup_reason = ""
-            if nr_clean:
+            if nr_norm:
                 if pair_key in existing_pairs:
                     dup_reason = f"⚠️ Nr. **{nr_clean}** datai **{row_date_str}** jau yra lentelėje!"
                 elif pair_key in seen_in_batch:
@@ -718,6 +738,8 @@ elif st.session_state.page == "vaztarasciai":
 
             if dup_reason:
                 st.warning(dup_reason)
+                dup_rids.append(rid)
+                dup_labels.append(f"#{idx + 1} ({nr_clean})")
                 if not st.checkbox("Vis tiek išsaugoti šį įrašą", key=f"vaz_dup_ok_{rid}"):
                     has_unconfirmed_dup = True
 
@@ -734,6 +756,17 @@ elif st.session_state.page == "vaztarasciai":
                 }
             )
 
+    if dup_rids:
+        st.warning(f"⚠️ Rasti dublikatai: {', '.join(dup_labels)}")
+        if st.button(f"🗑️ Pašalinti visus dublikatus ({len(dup_rids)})", use_container_width=True):
+            remaining = [r for r in st.session_state.vaz_rows if r not in dup_rids]
+            if not remaining:
+                st.session_state.vaz_row_counter += 1
+                remaining = [st.session_state.vaz_row_counter]
+            st.session_state.vaz_rows = remaining
+            st.session_state.flash_msg = f"Pašalinta dublikatų: {len(dup_rids)}"
+            st.rerun()
+
     if st.button("➕ Pridėti dar vieną važtaraštį ranka", use_container_width=True):
         st.session_state.vaz_row_counter += 1
         st.session_state.vaz_rows.append(st.session_state.vaz_row_counter)
@@ -742,7 +775,7 @@ elif st.session_state.page == "vaztarasciai":
     if st.button("💾 Išsaugoti visus važtaraščius", type="primary", use_container_width=True):
         valid_vaz = [r for r in collected_vaz if r["Kiekis"] > 0]
         if has_unconfirmed_dup:
-            st.error("Yra nepatvirtintų dublikatų – ištrink pasikartojantį (❌) arba pažymėk varnelę.")
+            st.error("Yra nepatvirtintų dublikatų – pašalink juos mygtuku aukščiau arba pažymėk varneles.")
         elif not valid_vaz:
             st.warning("Įvesk bent vieną važtaraštį su kiekiu didesniu nei 0.")
         else:
