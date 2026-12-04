@@ -88,8 +88,23 @@ st.markdown(
         font-size: 1.05rem;
     }}
 
-    h1, h2, h3, p, label, span, div {{
-        color: #f3f5f8;
+    /* Antriniai mygtukai: tamsus fonas + ryškus baltas tekstas */
+    .stButton > button[kind="secondary"] {{
+        background-color: rgba(34, 41, 54, 0.92) !important;
+        border: 1px solid rgba(255, 255, 255, 0.25) !important;
+        color: #ffffff !important;
+    }}
+    .stButton > button[kind="secondary"]:hover {{
+        background-color: rgba(48, 58, 76, 0.98) !important;
+        border-color: rgba(255, 255, 255, 0.45) !important;
+    }}
+    .stButton > button p {{
+        color: #ffffff !important;
+    }}
+
+    /* Antraštės ir metrikos šviesios, neliečiant įvedimo laukų */
+    h1, h2, h3, label, [data-testid="stMetricValue"], [data-testid="stMetricLabel"], [data-testid="stCaptionContainer"] {{
+        color: #f3f5f8 !important;
     }}
     </style>
     """,
@@ -101,12 +116,16 @@ st.markdown(
 def get_spreadsheet():
     if "gcp_service_account" not in st.secrets or "spreadsheet_url" not in st.secrets:
         return None
-    creds = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]),
-        scopes=SCOPES,
-    )
-    client = gspread.authorize(creds)
-    return client.open_by_url(st.secrets["spreadsheet_url"])
+    try:
+        info = dict(st.secrets["gcp_service_account"])
+        if "private_key" in info:
+            info["private_key"] = info["private_key"].replace("\\n", "\n")
+        creds = Credentials.from_service_account_info(info, scopes=SCOPES)
+        client = gspread.authorize(creds)
+        return client.open_by_url(st.secrets["spreadsheet_url"])
+    except Exception as exc:
+        st.error(f"Google Sheets prisijungimo klaida: {exc}")
+        return None
 
 
 def init_local_fallback() -> None:
@@ -159,7 +178,6 @@ def parse_waybill_ocr(image_file) -> dict:
     except Exception:
         text = pytesseract.image_to_string(img)
 
-    # Ieško numerio, tonažo ir valstybinio numerio
     nr_match = re.search(r"(?:Nr\.?|Serija|Važtaraštis)\s*[:#-]?\s*([A-Z0-9/-]{3,20})", text, re.IGNORECASE)
     qty_match = re.search(r"(\d{1,3}[.,]\d{1,3})\s*(?:t\b|ton|kg|m3|m³)", text, re.IGNORECASE)
     plate_match = re.search(r"\b([A-Z]{3}\s?\d{3})\b", text)
