@@ -1,4 +1,5 @@
 import base64
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +15,13 @@ try:
     import pytesseract
 except ImportError:
     pytesseract = None
+
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
 
 st.set_page_config(
     page_title="Kelių darbų knygutė",
@@ -196,6 +204,8 @@ def init_state() -> None:
         st.session_state.work_row_counter = 1
     if "work_rows" not in st.session_state:
         st.session_state.work_rows = [1]
+    if "work_obj_input" not in st.session_state:
+        st.session_state.work_obj_input = ""
     if "mat_row_counter" not in st.session_state:
         st.session_state.mat_row_counter = 1
     if "mat_rows" not in st.session_state:
@@ -284,6 +294,56 @@ def parse_waybill_ocr(image_file) -> dict:
         "transportas": plate_match.group(1).replace(" ", "") if plate_match else "",
         "medziaga": mat_guess,
     }
+
+
+def parse_works_from_audio(audio_file) -> dict | None:
+    if genai is None or types is None:
+        st.error("Trūksta `google-genai` bibliotekos (`requirements.txt`).")
+        return None
+    if "GEMINI_API_KEY" not in st.secrets:
+        st.error("Nerastas `GEMINI_API_KEY` raktas Streamlit Secrets nustatymuose.")
+        return None
+
+    prompt = f"""
+    Išklausyk lietuvišką kelių darbų vadovo balso įrašą apie atliktus darbus ir grąžink TIK validų JSON.
+    Struktūra:
+    {{
+      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip tuščia eilutė)",
+      "darbai": [
+        {{
+          "darbo_tipas": "pasirink tiksliai vieną iš sąrašo {DARBU_SARASAS}, arba jei netinka – 'Kitas darbas'",
+          "kitas_pavadinimas": "jei darbo_tipas yra 'Kitas darbas', įrašyk trumpą pavadinimą, kitaip ''",
+          "kiekis": 0.0,
+          "vnt": "tiksliai vienas iš {DARBU_VNT_SARASAS}",
+          "pastaba": "trumpa detalė, jei paminėta, kitaip ''"
+        }}
+      ]
+    }}
+    Jei pasakyta 'kvadratų' ar 'kvadratinių metrų' -> vnt: 'm²'.
+    Jei 'kubų' -> 'm³'. Jei 'tonų' -> 't'. Jei 'metrų' -> 'm'. Jei 'vienetų' -> 'vnt.'. Jei 'valandų' -> 'val.'.
+    """
+
+    try:
+        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+        audio_bytes = audio_file.getvalue()
+        mime_type = getattr(audio_file, "type", None) or "audio/wav"
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
+        )
+        raw_text = (response.text or "").strip()
+        raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
+        return json.loads(raw_text)
+    except Exception as exc:
+        st.error(f"Nepavyko atpažinti balso įrašo: {exc}")
+        return None
 
 
 def go_to(page_name: str) -> None:
@@ -397,7 +457,7 @@ elif st.session_state.page == "vaztarasciai":
             st.markdown("**Paskutiniai važtaraščiai**")
             st.dataframe(df_v.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (DINAMINĖS EILUTĖS SU DATA) ---
+# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (SU BALSO ĮVEDIMU + DINAMINĖS EILUTĖS) ---
 elif st.session_state.page == "darbai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -408,10 +468,57 @@ elif st.session_state.page == "darbai":
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
 
+    # Balso įvedimo blokas
+    with st.container(border=True):
+        st.markdown("**🎙️ Diktuoti atliktus darbus balsu**")
+        audio_val = st.audio_input("Paspausk mikrofoną ir pasakyk, kas atlikta")
+        if audio_val is not None and st.button("✨ Atpažinti ir užpildyti laukus", use_container_width=True):
+            with st.spinner("Analizuojamas balso įrašas..."):
+                parsed = parse_works_from_audio(audio_val)
+            if parsed:
+                if parsed.get("objektas"):
+                    st.session_state.work_obj_input = str(parsed["objektas"]).strip()
+                darbai_list = parsed.get("darbai") or []
+                if darbai_list:
+                    new_ids = []
+                    for item in darbai_list:
+                        st.session_state.work_row_counter += 1
+                        rid = st.session_state.work_row_counter
+                        new_ids.append(rid)
+
+                        d_tipas = item.get("darbo_tipas", "Kitas darbas")
+                        if d_tipas not in DARBU_SARASAS:
+                            st.session_state[f"work_sel_{rid}"] = "Kitas darbas"
+                            st.session_state[f"work_custom_{rid}"] = str(d_tipas)
+                        else:
+                            st.session_state[f"work_sel_{rid}"] = d_tipas
+                            if d_tipas == "Kitas darbas":
+                                st.session_state[f"work_custom_{rid}"] = str(item.get("kitas_pavadinimas", ""))
+
+                        try:
+                            qty_f = float(item.get("kiekis", 0.0))
+                        except (TypeError, ValueError):
+                            qty_f = 0.0
+                        st.session_state[f"work_qty_{rid}"] = max(0.0, qty_f)
+
+                        v_unit = item.get("vnt", "m²")
+                        st.session_state[f"work_unit_{rid}"] = v_unit if v_unit in DARBU_VNT_SARASAS else "m²"
+                        st.session_state[f"work_note_{rid}"] = str(item.get("pastaba", "")).strip()
+
+                    st.session_state.work_rows = new_ids
+                    st.session_state.flash_msg = f"Atpažinta darbų: {len(new_ids)}. Patikrink apačioje ir išsaugok."
+                    st.rerun()
+                else:
+                    st.warning("Įraše nepavyko atpažinti konkrečių darbų – pabandyk pasakyti aiškiau.")
+
     with st.container(border=True):
         c_date, c_obj = st.columns([1, 2])
         pasirinkta_data = c_date.date_input("Data", value=today_date, key="work_date")
-        objektas = c_obj.text_input("Objektas / gatvė / PK", placeholder="Pvz., Kelias 111, PK 4+200")
+        objektas = c_obj.text_input(
+            "Objektas / gatvė / PK",
+            placeholder="Pvz., Kelias 111, PK 4+200",
+            key="work_obj_input",
+        )
 
     collected_works = []
     for idx, rid in enumerate(st.session_state.work_rows):
