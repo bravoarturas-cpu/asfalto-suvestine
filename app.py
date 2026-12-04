@@ -218,23 +218,30 @@ def init_state() -> None:
             st.session_state[k] = v
 
 
-def load_records(sheet_name: str) -> pd.DataFrame:
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_sheet_records(sheet_name: str) -> pd.DataFrame:
     sh = get_spreadsheet()
-    if sh is not None:
+    if sh is None:
+        return pd.DataFrame()
+    ws = sh.worksheet(sheet_name)
+    data = ws.get_all_records(numericise_ignore=["all"])
+    df = pd.DataFrame(data)
+    if not df.empty and "Kiekis" in df.columns:
+        df["Kiekis"] = (
+            df["Kiekis"]
+            .astype(str)
+            .str.replace("\u00a0", "", regex=False)
+            .str.replace(" ", "", regex=False)
+            .str.replace(",", ".", regex=False)
+        )
+        df["Kiekis"] = pd.to_numeric(df["Kiekis"], errors="coerce")
+    return df
+
+
+def load_records(sheet_name: str) -> pd.DataFrame:
+    if get_spreadsheet() is not None:
         try:
-            ws = sh.worksheet(sheet_name)
-            data = ws.get_all_records(numericise_ignore=["all"])
-            df = pd.DataFrame(data)
-            if not df.empty and "Kiekis" in df.columns:
-                df["Kiekis"] = (
-                    df["Kiekis"]
-                    .astype(str)
-                    .str.replace("\u00a0", "", regex=False)
-                    .str.replace(" ", "", regex=False)
-                    .str.replace(",", ".", regex=False)
-                )
-                df["Kiekis"] = pd.to_numeric(df["Kiekis"], errors="coerce")
-            return df
+            return _fetch_sheet_records(sheet_name).copy()
         except gspread.WorksheetNotFound:
             return pd.DataFrame()
         except Exception as exc:
@@ -251,6 +258,7 @@ def append_records_batch(sheet_name: str, rows: list[dict]) -> bool:
         try:
             ws = sh.worksheet(sheet_name)
             ws.append_rows([list(r.values()) for r in rows], value_input_option="RAW")
+            _fetch_sheet_records.clear()
             st.session_state.last_saved[sheet_name] = len(rows)
             return True
         except Exception as exc:
@@ -282,6 +290,7 @@ def delete_sheet_rows(sheet_name: str, sheet_row_indices: list[int]) -> bool:
             ws = sh.worksheet(sheet_name)
             for s, e in ranges:
                 ws.delete_rows(s, e)
+            _fetch_sheet_records.clear()
             st.session_state.last_saved.pop(sheet_name, None)
             return True
         except Exception as exc:
@@ -312,6 +321,7 @@ def undo_last_save(sheet_name: str) -> bool:
                 return False
             start_row = max(2, total_rows - count + 1)
             ws.delete_rows(start_row, total_rows)
+            _fetch_sheet_records.clear()
             st.session_state.last_saved.pop(sheet_name, None)
             return True
         except Exception as exc:
@@ -398,6 +408,7 @@ def save_object_if_new(obj_name: str) -> None:
                 ws = sh.add_worksheet(title="Objektai", rows=200, cols=2)
                 ws.append_row(["Objektas"])
             ws.append_row([clean], value_input_option="RAW")
+            _fetch_sheet_records.clear()
         except Exception:
             pass
     else:
