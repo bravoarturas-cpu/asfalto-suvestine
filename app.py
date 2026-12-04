@@ -1,7 +1,8 @@
 import base64
 import re
-from datetime import date, datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import gspread
 import pandas as pd
@@ -26,6 +27,19 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
+DARBU_SARASAS = [
+    "Asfalto frezavimas",
+    "Asfaltavimas",
+    "Pagrindo įrengimas / stabilizavimas",
+    "Bortų keitimas / statymas",
+    "Pralaidų montavimas",
+    "Duobių remontas",
+    "Trinkelių klojimas",
+    "Kitas darbas",
+]
+
+DARBU_VNT_SARASAS = ["m²", "m", "m³", "t", "vnt.", "val."]
+
 MEDZIAGU_SARASAS = [
     "AC 11 surf",
     "AC 16 bin",
@@ -41,6 +55,13 @@ MEDZIAGU_SARASAS = [
 ]
 
 VNT_SARASAS = ["t", "m³", "m²", "vnt.", "l", "kg"]
+
+
+def now_lt() -> datetime:
+    try:
+        return datetime.now(ZoneInfo("Europe/Vilnius"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=2)))
 
 
 def get_base64_image() -> str | None:
@@ -171,6 +192,10 @@ def init_state() -> None:
         }
     if "ocr_prefill" not in st.session_state:
         st.session_state.ocr_prefill = {}
+    if "work_row_counter" not in st.session_state:
+        st.session_state.work_row_counter = 1
+    if "work_rows" not in st.session_state:
+        st.session_state.work_rows = [1]
     if "mat_row_counter" not in st.session_state:
         st.session_state.mat_row_counter = 1
     if "mat_rows" not in st.session_state:
@@ -268,13 +293,15 @@ def go_to(page_name: str) -> None:
 
 init_state()
 sheets_connected = get_spreadsheet() is not None
-today_str = datetime.now().strftime("%Y-%m-%d")
+current_dt = now_lt()
+today_date = current_dt.date()
+today_str = current_dt.strftime("%Y-%m-%d")
 
 # --- PRADINIS EKRANAS (3 DIDELI MYGTUKAI) ---
 if st.session_state.page == "home":
     st.title("🛣️ Kelių darbų knygutė")
     if sheets_connected:
-        st.caption(f"🟢 Prijungta prie „Google Sheets“ · {today_str}")
+        st.caption(f"🟢 Prijungta prie „Google Sheets“ · {today_str} {current_dt.strftime('%H:%M')}")
     else:
         st.warning("🟡 Demo režimas (duomenys laikomi tik sesijoje). Prijunk „Google Sheets“ per Secrets.")
 
@@ -312,6 +339,10 @@ elif st.session_state.page == "vaztarasciai":
 
     st.subheader("📄 Važtaraščių skaitytuvas")
 
+    if st.session_state.flash_msg:
+        st.success(st.session_state.flash_msg)
+        st.session_state.flash_msg = ""
+
     with st.container(border=True):
         src_mode = st.radio("Šaltinis", ["📷 Kamera", "📁 Įkelti nuotrauką"], horizontal=True)
         img_file = (
@@ -332,7 +363,9 @@ elif st.session_state.page == "vaztarasciai":
     pre = st.session_state.ocr_prefill
     with st.container(border=True):
         st.markdown("**Patikrink ir išsaugok važtaraštį**")
-        objektas = st.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
+        c_date, c_obj = st.columns([1, 2])
+        pasirinkta_data = c_date.date_input("Data", value=today_date, key="vaz_date")
+        objektas = c_obj.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
         nr = st.text_input("Važtaraščio Nr.", value=pre.get("nr", ""))
         medziaga = st.text_input("Medžiaga", value=pre.get("medziaga", ""), placeholder="Pvz., AC 11 surf, Skalda 0/32")
         c1, c2 = st.columns(2)
@@ -342,10 +375,9 @@ elif st.session_state.page == "vaztarasciai":
         pastaba = st.text_input("Pastaba", placeholder="Nebūtina")
 
         if st.button("💾 Išsaugoti važtaraštį", type="primary", use_container_width=True):
-            now = datetime.now()
             row = {
-                "Data": now.strftime("%Y-%m-%d"),
-                "Laikas": now.strftime("%H:%M"),
+                "Data": pasirinkta_data.strftime("%Y-%m-%d"),
+                "Laikas": now_lt().strftime("%H:%M"),
                 "Objektas": objektas.strip(),
                 "Vaztarascio_nr": nr.strip(),
                 "Medziaga": medziaga.strip(),
@@ -356,7 +388,7 @@ elif st.session_state.page == "vaztarasciai":
             }
             if append_record("Vaztarasciai", row):
                 st.session_state.ocr_prefill = {}
-                st.success("Važtaraštis išsaugotas.")
+                st.session_state.flash_msg = "Važtaraštis išsaugotas."
                 st.rerun()
 
     df_v = load_records("Vaztarasciai")
@@ -365,49 +397,79 @@ elif st.session_state.page == "vaztarasciai":
             st.markdown("**Paskutiniai važtaraščiai**")
             st.dataframe(df_v.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS ---
+# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (DINAMINĖS EILUTĖS SU DATA) ---
 elif st.session_state.page == "darbai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
 
     st.subheader("🛠️ Atliktų darbų įvedimas")
 
+    if st.session_state.flash_msg:
+        st.success(st.session_state.flash_msg)
+        st.session_state.flash_msg = ""
+
     with st.container(border=True):
-        objektas = st.text_input("Objektas / gatvė / PK", placeholder="Pvz., Kelias 111, PK 4+200")
-        darbo_tipas = st.selectbox(
-            "Darbo tipas",
-            [
-                "Asfalto frezavimas",
-                "Asfaltavimas",
-                "Pagrindo įrengimas / stabilizavimas",
-                "Bortų keitimas / statymas",
-                "Pralaidų montavimas",
-                "Duobių remontas",
-                "Trinkelių klojimas",
-                "Kitas darbas",
-            ],
-        )
-        if darbo_tipas == "Kitas darbas":
-            darbo_tipas = st.text_input("Įrašyk darbo pavadinimą")
+        c_date, c_obj = st.columns([1, 2])
+        pasirinkta_data = c_date.date_input("Data", value=today_date, key="work_date")
+        objektas = c_obj.text_input("Objektas / gatvė / PK", placeholder="Pvz., Kelias 111, PK 4+200")
 
-        c1, c2 = st.columns(2)
-        kiekis = c1.number_input("Atliktas kiekis", min_value=0.0, value=0.0, step=1.0)
-        vnt = c2.selectbox("Vnt.", ["m²", "m", "m³", "t", "vnt.", "val."])
-        pastaba = st.text_area("Pastaba", height=80, placeholder="Trumpa detalė, kliūtis ar technika...")
+    collected_works = []
+    for idx, rid in enumerate(st.session_state.work_rows):
+        with st.container(border=True):
+            h_col, del_col = st.columns([5, 1])
+            h_col.markdown(f"**Darbas #{idx + 1}**")
+            if len(st.session_state.work_rows) > 1:
+                if del_col.button("❌", key=f"rm_work_{rid}"):
+                    st.session_state.work_rows.remove(rid)
+                    st.rerun()
 
-        if st.button("💾 Išsaugoti darbą", type="primary", use_container_width=True):
-            now = datetime.now()
-            row = {
-                "Data": now.strftime("%Y-%m-%d"),
-                "Laikas": now.strftime("%H:%M"),
-                "Objektas": objektas.strip(),
-                "Darbo_tipas": darbo_tipas.strip(),
-                "Kiekis": kiekis,
-                "Vnt": vnt,
-                "Pastaba": pastaba.strip(),
-            }
-            if append_record("Atlikti_darbai", row):
-                st.success("Darbas įrašytas.")
+            darbo_tipas = st.selectbox("Darbo tipas", DARBU_SARASAS, key=f"work_sel_{rid}")
+            if darbo_tipas == "Kitas darbas":
+                darbo_tipas = st.text_input("Įrašyk darbo pavadinimą", key=f"work_custom_{rid}")
+
+            c1, c2 = st.columns(2)
+            kiekis = c1.number_input("Atliktas kiekis", min_value=0.0, value=0.0, step=1.0, key=f"work_qty_{rid}")
+            vnt = c2.selectbox("Vnt.", DARBU_VNT_SARASAS, key=f"work_unit_{rid}")
+            pastaba = st.text_input("Pastaba", placeholder="Nebūtina", key=f"work_note_{rid}")
+
+            collected_works.append(
+                {
+                    "Darbo_tipas": darbo_tipas.strip(),
+                    "Kiekis": kiekis,
+                    "Vnt": vnt,
+                    "Pastaba": pastaba.strip(),
+                }
+            )
+
+    if st.button("➕ Pridėti dar vieną darbo eilutę", use_container_width=True):
+        st.session_state.work_row_counter += 1
+        st.session_state.work_rows.append(st.session_state.work_row_counter)
+        st.rerun()
+
+    if st.button("💾 Išsaugoti visus darbus", type="primary", use_container_width=True):
+        valid_works = [r for r in collected_works if r["Darbo_tipas"] and r["Kiekis"] > 0]
+        if not valid_works:
+            st.warning("Įvesk bent vieną darbą su kiekiu didesniu nei 0.")
+        else:
+            now_time = now_lt().strftime("%H:%M")
+            date_str = pasirinkta_data.strftime("%Y-%m-%d")
+            obj_str = objektas.strip()
+            rows_to_save = [
+                {
+                    "Data": date_str,
+                    "Laikas": now_time,
+                    "Objektas": obj_str,
+                    "Darbo_tipas": item["Darbo_tipas"],
+                    "Kiekis": item["Kiekis"],
+                    "Vnt": item["Vnt"],
+                    "Pastaba": item["Pastaba"],
+                }
+                for item in valid_works
+            ]
+            if append_records_batch("Atlikti_darbai", rows_to_save):
+                st.session_state.work_row_counter += 1
+                st.session_state.work_rows = [st.session_state.work_row_counter]
+                st.session_state.flash_msg = f"Išsaugota darbų eilučių: {len(rows_to_save)}"
                 st.rerun()
 
     df_d = load_records("Atlikti_darbai")
@@ -429,7 +491,7 @@ elif st.session_state.page == "medziagos":
 
     with st.container(border=True):
         c_date, c_obj = st.columns([1, 2])
-        pasirinkta_data = c_date.date_input("Data", value=date.today())
+        pasirinkta_data = c_date.date_input("Data", value=today_date, key="mat_date")
         objektas = c_obj.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
 
     collected_rows = []
@@ -470,7 +532,7 @@ elif st.session_state.page == "medziagos":
         if not valid_items:
             st.warning("Įvesk bent vieną medžiagą su kiekiu didesniu nei 0.")
         else:
-            now_time = datetime.now().strftime("%H:%M")
+            now_time = now_lt().strftime("%H:%M")
             date_str = pasirinkta_data.strftime("%Y-%m-%d")
             obj_str = objektas.strip()
             rows_to_save = [
