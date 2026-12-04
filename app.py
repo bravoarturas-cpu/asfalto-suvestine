@@ -1,6 +1,6 @@
 import base64
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import gspread
@@ -82,13 +82,12 @@ st.markdown(
     }}
 
     .stButton > button {{
-        min-height: 3.6rem;
+        min-height: 3.4rem;
         border-radius: 14px;
         font-weight: 600;
-        font-size: 1.05rem;
+        font-size: 1.02rem;
     }}
 
-    /* Antriniai mygtukai: tamsus fonas + ryškus baltas tekstas */
     .stButton > button[kind="secondary"] {{
         background-color: rgba(34, 41, 54, 0.92) !important;
         border: 1px solid rgba(255, 255, 255, 0.25) !important;
@@ -102,8 +101,12 @@ st.markdown(
         color: #ffffff !important;
     }}
 
-    /* Antraštės ir metrikos šviesios, neliečiant įvedimo laukų */
-    h1, h2, h3, label, [data-testid="stMetricValue"], [data-testid="stMetricLabel"], [data-testid="stCaptionContainer"] {{
+    h1, h2, h3, label,
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricLabel"],
+    [data-testid="stCaptionContainer"],
+    div[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stMarkdownContainer"] p,
+    div[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stMarkdownContainer"] li {{
         color: #f3f5f8 !important;
     }}
     </style>
@@ -139,6 +142,8 @@ def init_local_fallback() -> None:
         }
     if "ocr_prefill" not in st.session_state:
         st.session_state.ocr_prefill = {}
+    if "mat_queue" not in st.session_state:
+        st.session_state.mat_queue = []
 
 
 def load_records(sheet_name: str) -> pd.DataFrame:
@@ -165,6 +170,22 @@ def append_record(sheet_name: str, row_dict: dict) -> bool:
             st.error(f"Nepavyko įrašyti į „Google Sheets“: {exc}")
             return False
     st.session_state.local_db[sheet_name].append(row_dict)
+    return True
+
+
+def append_records_batch(sheet_name: str, rows: list[dict]) -> bool:
+    if not rows:
+        return False
+    sh = get_spreadsheet()
+    if sh is not None:
+        try:
+            ws = sh.worksheet(sheet_name)
+            ws.append_rows([list(r.values()) for r in rows], value_input_option="USER_ENTERED")
+            return True
+        except Exception as exc:
+            st.error(f"Nepavyko įrašyti į „Google Sheets“: {exc}")
+            return False
+    st.session_state.local_db[sheet_name].extend(rows)
     return True
 
 
@@ -362,7 +383,7 @@ elif st.session_state.page == "darbai":
             st.markdown("**Paskutiniai atlikti darbai**")
             st.dataframe(df_d.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 3. SUNAUDOTOS MEDŽIAGOS ---
+# --- 3. SUNAUDOTOS MEDŽIAGOS (SU DATA IR EILE) ---
 elif st.session_state.page == "medziagos":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -370,7 +391,10 @@ elif st.session_state.page == "medziagos":
     st.subheader("🧱 Sunaudotos medžiagos")
 
     with st.container(border=True):
-        objektas = st.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
+        c_date, c_obj = st.columns([1, 2])
+        pasirinkta_data = c_date.date_input("Data", value=date.today())
+        objektas = c_obj.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
+
         medz_pasirinkimas = st.selectbox(
             "Medžiaga",
             [
@@ -393,21 +417,76 @@ elif st.session_state.page == "medziagos":
         c1, c2 = st.columns(2)
         kiekis = c1.number_input("Sunaudotas kiekis", min_value=0.0, value=0.0, step=0.5)
         vnt = c2.selectbox("Vnt.", ["t", "m³", "m²", "vnt.", "l", "kg"])
-        pastaba = st.text_input("Pastaba", placeholder="Pvz., liko objekte / sunaudota pilnai")
+        pastaba = st.text_input("Pastaba", placeholder="Nebūtina (pvz., liko objekte)")
 
-        if st.button("💾 Išsaugoti medžiagą", type="primary", use_container_width=True):
-            now = datetime.now()
-            row = {
-                "Data": now.strftime("%Y-%m-%d"),
-                "Laikas": now.strftime("%H:%M"),
-                "Objektas": objektas.strip(),
-                "Medziaga": medz_pasirinkimas.strip(),
-                "Kiekis": kiekis,
-                "Vnt": vnt,
-                "Pastaba": pastaba.strip(),
-            }
-            if append_record("Sunaudotos_medziagos", row):
-                st.success("Sunaudota medžiaga įrašyta.")
+        if st.button("➕ Pridėti į eilę", use_container_width=True):
+            mat_name = medz_pasirinkimas.strip()
+            note_txt = pastaba.strip()
+            if not mat_name:
+                st.warning("Įrašyk medžiagos pavadinimą.")
+            elif kiekis <= 0:
+                st.warning("Įvesk kiekį didesnį nei 0.")
+            else:
+                # Jei ta pati medžiaga ir mato vnt. jau yra eilėje – supliusuojam
+                merged = False
+                for item in st.session_state.mat_queue:
+                    if item["Medziaga"] == mat_name and item["Vnt"] == vnt:
+                        item["Kiekis"] = round(item["Kiekis"] + kiekis, 3)
+                        if note_txt:
+                            item["Pastaba"] = f"{item['Pastaba']}; {note_txt}".strip("; ")
+                        merged = True
+                        break
+                if not merged:
+                    st.session_state.mat_queue.append(
+                        {
+                            "Medziaga": mat_name,
+                            "Kiekis": round(kiekis, 3),
+                            "Vnt": vnt,
+                            "Pastaba": note_txt,
+                        }
+                    )
+                st.rerun()
+
+    # Paruošta eilė išsaugojimui
+    if st.session_state.mat_queue:
+        with st.container(border=True):
+            st.markdown(f"**Paruošta eilė ({pasirinkta_data.strftime('%Y-%m-%d')}):**")
+            for idx, item in enumerate(st.session_state.mat_queue):
+                col_txt, col_del = st.columns([5, 1])
+                note_part = f" · *{item['Pastaba']}*" if item["Pastaba"] else ""
+                col_txt.markdown(f"**{idx + 1}. {item['Medziaga']}** — {item['Kiekis']} {item['Vnt']}{note_part}")
+                if col_del.button("❌", key=f"del_mat_{idx}"):
+                    st.session_state.mat_queue.pop(idx)
+                    st.rerun()
+
+            b1, b2 = st.columns([3, 1])
+            if b1.button(
+                f"💾 Išsaugoti visą eilę ({len(st.session_state.mat_queue)})",
+                type="primary",
+                use_container_width=True,
+            ):
+                now_time = datetime.now().strftime("%H:%M")
+                date_str = pasirinkta_data.strftime("%Y-%m-%d")
+                obj_str = objektas.strip()
+                rows_to_save = [
+                    {
+                        "Data": date_str,
+                        "Laikas": now_time,
+                        "Objektas": obj_str,
+                        "Medziaga": item["Medziaga"],
+                        "Kiekis": item["Kiekis"],
+                        "Vnt": item["Vnt"],
+                        "Pastaba": item["Pastaba"],
+                    }
+                    for item in st.session_state.mat_queue
+                ]
+                if append_records_batch("Sunaudotos_medziagos", rows_to_save):
+                    st.session_state.mat_queue = []
+                    st.success(f"Išsaugota įrašų: {len(rows_to_save)}")
+                    st.rerun()
+
+            if b2.button("🗑️ Valyti", use_container_width=True):
+                st.session_state.mat_queue = []
                 st.rerun()
 
     df_m = load_records("Sunaudotos_medziagos")
