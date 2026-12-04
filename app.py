@@ -1,6 +1,7 @@
 import base64
 import json
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -194,12 +195,16 @@ def init_state() -> None:
         "vaz_row_counter": 1,
         "vaz_rows": [1],
         "vaz_upload_key": 0,
+        "vaz_ed_key": 0,
         "work_row_counter": 1,
         "work_rows": [1],
         "work_audio_key": 0,
+        "work_ed_key": 0,
         "mat_row_counter": 1,
         "mat_rows": [1],
         "mat_audio_key": 0,
+        "mat_ed_key": 0,
+        "last_saved": {},
         "flash_msg": "",
     }
     for k, v in defaults.items():
@@ -228,12 +233,130 @@ def append_records_batch(sheet_name: str, rows: list[dict]) -> bool:
         try:
             ws = sh.worksheet(sheet_name)
             ws.append_rows([list(r.values()) for r in rows], value_input_option="RAW")
+            st.session_state.last_saved[sheet_name] = len(rows)
             return True
         except Exception as exc:
             st.error(f"Nepavyko įrašyti į „Google Sheets“: {exc}")
             return False
     st.session_state.local_db[sheet_name].extend(rows)
+    st.session_state.last_saved[sheet_name] = len(rows)
     return True
+
+
+def delete_sheet_rows(sheet_name: str, sheet_row_indices: list[int]) -> bool:
+    clean_rows = sorted(set(int(r) for r in sheet_row_indices if int(r) >= 2), reverse=True)
+    if not clean_rows:
+        return False
+
+    # Sujungiame gretimus eilučių numerius į intervalus (mažiau API užklausų)
+    ranges = []
+    start = end = clean_rows[0]
+    for r in clean_rows[1:]:
+        if r == start - 1:
+            start = r
+        else:
+            ranges.append((start, end))
+            start = end = r
+    ranges.append((start, end))
+
+    sh = get_spreadsheet()
+    if sh is not None:
+        try:
+            ws = sh.worksheet(sheet_name)
+            for s, e in ranges:
+                ws.delete_rows(s, e)
+            st.session_state.last_saved.pop(sheet_name, None)
+            return True
+        except Exception as exc:
+            st.error(f"Nepavyko ištrinti eilučių iš „Google Sheets“: {exc}")
+            return False
+
+    db_list = st.session_state.local_db.get(sheet_name, [])
+    for r in clean_rows:
+        idx = r - 2
+        if 0 <= idx < len(db_list):
+            db_list.pop(idx)
+    st.session_state.last_saved.pop(sheet_name, None)
+    return True
+
+
+def undo_last_save(sheet_name: str) -> bool:
+    count = st.session_state.last_saved.get(sheet_name, 0)
+    if count <= 0:
+        return False
+
+    sh = get_spreadsheet()
+    if sh is not None:
+        try:
+            ws = sh.worksheet(sheet_name)
+            total_rows = len(ws.get_all_values())
+            if total_rows <= 1:
+                st.session_state.last_saved.pop(sheet_name, None)
+                return False
+            start_row = max(2, total_rows - count + 1)
+            ws.delete_rows(start_row, total_rows)
+            st.session_state.last_saved.pop(sheet_name, None)
+            return True
+        except Exception as exc:
+            st.error(f"Nepavyko atšaukti paskutinio išsaugojimo: {exc}")
+            return False
+
+    db_list = st.session_state.local_db.get(sheet_name, [])
+    del db_list[-count:]
+    st.session_state.last_saved.pop(sheet_name, None)
+    return True
+
+
+def render_undo_banner(sheet_name: str, key_prefix: str) -> None:
+    count = st.session_state.last_saved.get(sheet_name, 0)
+    if count > 0:
+        if st.button(
+            f"↩️ Atšaukti paskutinį išsaugojimą ({count} eil.)",
+            key=f"undo_{key_prefix}",
+            use_container_width=True,
+        ):
+            if undo_last_save(sheet_name):
+                st.session_state[f"{key_prefix}_ed_key"] += 1
+                st.session_state.flash_msg = f"Paskutinis išsaugojimas atšauktas (ištrinta eilučių: {count})."
+                st.rerun()
+
+
+def render_recent_with_delete(df: pd.DataFrame, sheet_name: str, title: str, key_prefix: str, limit: int = 20) -> None:
+    if df.empty:
+        return
+    with st.container(border=True):
+        st.markdown(f"**{title}**")
+        st.caption("Pažymėk varneles stulpelyje „Trinti“, jei nori pašalinti klaidingas eilutes.")
+
+        tail_df = df.tail(limit).copy()
+        row_map = (tail_df.index + 2).tolist()[::-1]
+
+        display_df = tail_df.iloc[::-1].reset_index(drop=True)
+        display_df.insert(0, "Trinti", False)
+
+        disabled_cols = [c for c in display_df.columns if c != "Trinti"]
+        ed_key = f"ed_{key_prefix}_{st.session_state[f'{key_prefix}_ed_key']}"
+
+        edited_df = st.data_editor(
+            display_df,
+            use_container_width=True,
+            hide_index=True,
+            disabled=disabled_cols,
+            column_config={"Trinti": st.column_config.CheckboxColumn("Trinti", default=False)},
+            key=ed_key,
+        )
+
+        to_delete = [row_map[i] for i, checked in enumerate(edited_df["Trinti"].tolist()) if checked]
+        if to_delete:
+            if st.button(
+                f"🗑️ Ištrinti pažymėtas eilutes ({len(to_delete)})",
+                key=f"del_btn_{key_prefix}",
+                use_container_width=True,
+            ):
+                if delete_sheet_rows(sheet_name, to_delete):
+                    st.session_state[f"{key_prefix}_ed_key"] += 1
+                    st.session_state.flash_msg = f"Ištrinta eilučių: {len(to_delete)}"
+                    st.rerun()
 
 
 def get_objects_list() -> list[str]:
@@ -332,18 +455,26 @@ def parse_waybill_gemini(image_file) -> dict | None:
       "pastaba": "trumpa pastaba, pvz. vežėjas (jei matosi, kitaip '')"
     }}
     """
-    try:
-        mime_type = getattr(image_file, "type", None) or guess_mime_type(getattr(image_file, "name", ""))
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[prompt, types.Part.from_bytes(data=image_file.getvalue(), mime_type=mime_type)],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        raw_text = re.sub(r"^```json\s*|\s*```$", "", (response.text or "").strip())
-        return json.loads(raw_text)
-    except Exception as exc:
-        st.error(f"Nepavyko nuskaityti ({getattr(image_file, 'name', 'nuotrauka')}): {exc}")
-        return None
+    mime_type = getattr(image_file, "type", None) or guess_mime_type(getattr(image_file, "name", ""))
+    img_bytes = image_file.getvalue()
+
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[prompt, types.Part.from_bytes(data=img_bytes, mime_type=mime_type)],
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            raw_text = re.sub(r"^```json\s*|\s*```$", "", (response.text or "").strip())
+            time.sleep(0.5)
+            return json.loads(raw_text)
+        except Exception as exc:
+            err_str = str(exc)
+            if ("503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            st.error(f"Nepavyko nuskaityti ({getattr(image_file, 'name', 'nuotrauka')}): {exc}")
+            return None
 
 
 def parse_works_from_audio(audio_file) -> dict | None:
@@ -466,6 +597,8 @@ elif st.session_state.page == "vaztarasciai":
     if st.session_state.flash_msg:
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
+
+    render_undo_banner("Vaztarasciai", "vaz")
 
     objects_list = get_objects_list()
 
@@ -631,13 +764,11 @@ elif st.session_state.page == "vaztarasciai":
             if append_records_batch("Vaztarasciai", rows_to_save):
                 st.session_state.vaz_row_counter += 1
                 st.session_state.vaz_rows = [st.session_state.vaz_row_counter]
+                st.session_state.vaz_ed_key += 1
                 st.session_state.flash_msg = f"Išsaugota važtaraščių: {len(rows_to_save)}"
                 st.rerun()
 
-    if not df_v.empty:
-        with st.container(border=True):
-            st.markdown("**Paskutiniai važtaraščiai**")
-            st.dataframe(df_v.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
+    render_recent_with_delete(df_v, "Vaztarasciai", "Paskutiniai važtaraščiai", "vaz")
 
 # --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS ---
 elif st.session_state.page == "darbai":
@@ -648,6 +779,8 @@ elif st.session_state.page == "darbai":
     if st.session_state.flash_msg:
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
+
+    render_undo_banner("Atlikti_darbai", "work")
 
     objects_list = get_objects_list()
 
@@ -751,14 +884,12 @@ elif st.session_state.page == "darbai":
             if append_records_batch("Atlikti_darbai", rows_to_save):
                 st.session_state.work_row_counter += 1
                 st.session_state.work_rows = [st.session_state.work_row_counter]
+                st.session_state.work_ed_key += 1
                 st.session_state.flash_msg = f"Išsaugota darbų eilučių: {len(rows_to_save)}"
                 st.rerun()
 
     df_d = load_records("Atlikti_darbai")
-    if not df_d.empty:
-        with st.container(border=True):
-            st.markdown("**Paskutiniai atlikti darbai**")
-            st.dataframe(df_d.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
+    render_recent_with_delete(df_d, "Atlikti_darbai", "Paskutiniai atlikti darbai", "work")
 
 # --- 3. SUNAUDOTOS MEDŽIAGOS ---
 elif st.session_state.page == "medziagos":
@@ -769,6 +900,8 @@ elif st.session_state.page == "medziagos":
     if st.session_state.flash_msg:
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
+
+    render_undo_banner("Sunaudotos_medziagos", "mat")
 
     objects_list = get_objects_list()
 
@@ -872,14 +1005,12 @@ elif st.session_state.page == "medziagos":
             if append_records_batch("Sunaudotos_medziagos", rows_to_save):
                 st.session_state.mat_row_counter += 1
                 st.session_state.mat_rows = [st.session_state.mat_row_counter]
+                st.session_state.mat_ed_key += 1
                 st.session_state.flash_msg = f"Išsaugota medžiagų eilučių: {len(rows_to_save)}"
                 st.rerun()
 
     df_m = load_records("Sunaudotos_medziagos")
-    if not df_m.empty:
-        with st.container(border=True):
-            st.markdown("**Paskutiniai medžiagų įrašai**")
-            st.dataframe(df_m.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
+    render_recent_with_delete(df_m, "Sunaudotos_medziagos", "Paskutiniai medžiagų įrašai", "mat")
 
 # --- 4. FILTRUOJAMA SUVESTINĖ / ATASKAITA ---
 elif st.session_state.page == "suvestine":
