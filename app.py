@@ -206,6 +206,8 @@ def init_state() -> None:
         st.session_state.work_rows = [1]
     if "work_obj_input" not in st.session_state:
         st.session_state.work_obj_input = ""
+    if "work_audio_key" not in st.session_state:
+        st.session_state.work_audio_key = 0
     if "mat_row_counter" not in st.session_state:
         st.session_state.mat_row_counter = 1
     if "mat_rows" not in st.session_state:
@@ -457,7 +459,7 @@ elif st.session_state.page == "vaztarasciai":
             st.markdown("**Paskutiniai važtaraščiai**")
             st.dataframe(df_v.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (SU BALSO ĮVEDIMU + DINAMINĖS EILUTĖS) ---
+# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (SU BALSO ĮVEDIMU + IŠTRYNIMU) ---
 elif st.session_state.page == "darbai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -471,45 +473,55 @@ elif st.session_state.page == "darbai":
     # Balso įvedimo blokas
     with st.container(border=True):
         st.markdown("**🎙️ Diktuoti atliktus darbus balsu**")
-        audio_val = st.audio_input("Paspausk mikrofoną ir pasakyk, kas atlikta")
-        if audio_val is not None and st.button("✨ Atpažinti ir užpildyti laukus", use_container_width=True):
-            with st.spinner("Analizuojamas balso įrašas..."):
-                parsed = parse_works_from_audio(audio_val)
-            if parsed:
-                if parsed.get("objektas"):
-                    st.session_state.work_obj_input = str(parsed["objektas"]).strip()
-                darbai_list = parsed.get("darbai") or []
-                if darbai_list:
-                    new_ids = []
-                    for item in darbai_list:
-                        st.session_state.work_row_counter += 1
-                        rid = st.session_state.work_row_counter
-                        new_ids.append(rid)
+        audio_val = st.audio_input(
+            "Paspausk mikrofoną ir pasakyk, kas atlikta",
+            key=f"work_audio_{st.session_state.work_audio_key}",
+        )
+        if audio_val is not None:
+            col_rec, col_clr = st.columns([3, 1])
+            if col_rec.button("✨ Atpažinti ir užpildyti", use_container_width=True):
+                with st.spinner("Analizuojamas balso įrašas..."):
+                    parsed = parse_works_from_audio(audio_val)
+                if parsed:
+                    if parsed.get("objektas"):
+                        st.session_state.work_obj_input = str(parsed["objektas"]).strip()
+                    darbai_list = parsed.get("darbai") or []
+                    if darbai_list:
+                        new_ids = []
+                        for item in darbai_list:
+                            st.session_state.work_row_counter += 1
+                            rid = st.session_state.work_row_counter
+                            new_ids.append(rid)
 
-                        d_tipas = item.get("darbo_tipas", "Kitas darbas")
-                        if d_tipas not in DARBU_SARASAS:
-                            st.session_state[f"work_sel_{rid}"] = "Kitas darbas"
-                            st.session_state[f"work_custom_{rid}"] = str(d_tipas)
-                        else:
-                            st.session_state[f"work_sel_{rid}"] = d_tipas
-                            if d_tipas == "Kitas darbas":
-                                st.session_state[f"work_custom_{rid}"] = str(item.get("kitas_pavadinimas", ""))
+                            d_tipas = item.get("darbo_tipas", "Kitas darbas")
+                            if d_tipas not in DARBU_SARASAS:
+                                st.session_state[f"work_sel_{rid}"] = "Kitas darbas"
+                                st.session_state[f"work_custom_{rid}"] = str(d_tipas)
+                            else:
+                                st.session_state[f"work_sel_{rid}"] = d_tipas
+                                if d_tipas == "Kitas darbas":
+                                    st.session_state[f"work_custom_{rid}"] = str(item.get("kitas_pavadinimas", ""))
 
-                        try:
-                            qty_f = float(item.get("kiekis", 0.0))
-                        except (TypeError, ValueError):
-                            qty_f = 0.0
-                        st.session_state[f"work_qty_{rid}"] = max(0.0, qty_f)
+                            try:
+                                qty_f = float(item.get("kiekis", 0.0))
+                            except (TypeError, ValueError):
+                                qty_f = 0.0
+                            st.session_state[f"work_qty_{rid}"] = max(0.0, qty_f)
 
-                        v_unit = item.get("vnt", "m²")
-                        st.session_state[f"work_unit_{rid}"] = v_unit if v_unit in DARBU_VNT_SARASAS else "m²"
-                        st.session_state[f"work_note_{rid}"] = str(item.get("pastaba", "")).strip()
+                            v_unit = item.get("vnt", "m²")
+                            st.session_state[f"work_unit_{rid}"] = v_unit if v_unit in DARBU_VNT_SARASAS else "m²"
+                            st.session_state[f"work_note_{rid}"] = str(item.get("pastaba", "")).strip()
 
-                    st.session_state.work_rows = new_ids
-                    st.session_state.flash_msg = f"Atpažinta darbų: {len(new_ids)}. Patikrink apačioje ir išsaugok."
-                    st.rerun()
-                else:
-                    st.warning("Įraše nepavyko atpažinti konkrečių darbų – pabandyk pasakyti aiškiau.")
+                        st.session_state.work_rows = new_ids
+                        st.session_state.work_audio_key += 1
+                        st.session_state.flash_msg = f"Atpažinta darbų: {len(new_ids)}. Patikrink apačioje ir išsaugok."
+                        st.rerun()
+                    else:
+                        st.warning("Įraše nepavyko atpažinti konkrečių darbų – pabandyk pasakyti aiškiau.")
+
+            if col_clr.button("🗑️ Ištrinti", use_container_width=True):
+                st.session_state.work_audio_key += 1
+                st.rerun()
 
     with st.container(border=True):
         c_date, c_obj = st.columns([1, 2])
