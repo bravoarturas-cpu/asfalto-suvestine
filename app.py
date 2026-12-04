@@ -9,12 +9,6 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from PIL import Image, ImageOps
-
-try:
-    import pytesseract
-except ImportError:
-    pytesseract = None
 
 try:
     from google import genai
@@ -34,6 +28,8 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 DARBU_SARASAS = [
     "Asfalto frezavimas",
@@ -126,27 +122,26 @@ st.markdown(
         margin-bottom: 0.75rem;
     }}
 
-    .stButton > button {{
+    .stButton > button, .stDownloadButton > button {{
         min-height: 3.3rem;
         border-radius: 14px;
         font-weight: 600;
         font-size: 1.02rem;
     }}
 
-    .stButton > button[kind="secondary"] {{
+    .stButton > button[kind="secondary"], .stDownloadButton > button {{
         background-color: rgba(34, 41, 54, 0.92) !important;
         border: 1px solid rgba(255, 255, 255, 0.25) !important;
         color: #ffffff !important;
     }}
-    .stButton > button[kind="secondary"]:hover {{
+    .stButton > button[kind="secondary"]:hover, .stDownloadButton > button:hover {{
         background-color: rgba(48, 58, 76, 0.98) !important;
         border-color: rgba(255, 255, 255, 0.45) !important;
     }}
-    .stButton > button p {{
+    .stButton > button p, .stDownloadButton > button p {{
         color: #ffffff !important;
     }}
 
-    /* Visas tekstas ant tamsaus fono – ryškiai baltas */
     h1, h2, h3, label,
     [data-testid="stMetricValue"],
     [data-testid="stMetricLabel"],
@@ -156,12 +151,12 @@ st.markdown(
     [data-testid="stMarkdownContainer"] em,
     [data-testid="stMarkdownContainer"] li,
     [data-testid="stRadio"] label,
+    [data-testid="stCheckbox"] label,
     [data-testid="stExpander"] summary,
     [data-testid="stExpander"] summary p {{
         color: #f3f5f8 !important;
     }}
 
-    /* Įspėjimų ir sėkmės juostelės (šviesus fonas -> tamsus tekstas) */
     [data-testid="stAlert"] p,
     [data-testid="stAlert"] strong,
     [data-testid="stAlert"] span {{
@@ -190,34 +185,26 @@ def get_spreadsheet():
 
 
 def init_state() -> None:
-    if "page" not in st.session_state:
-        st.session_state.page = "home"
-    if "local_db" not in st.session_state:
-        st.session_state.local_db = {
+    defaults = {
+        "page": "home",
+        "local_db": {
             "Vaztarasciai": [],
             "Atlikti_darbai": [],
             "Sunaudotos_medziagos": [],
-        }
-    if "ocr_prefill" not in st.session_state:
-        st.session_state.ocr_prefill = {}
-    if "work_row_counter" not in st.session_state:
-        st.session_state.work_row_counter = 1
-    if "work_rows" not in st.session_state:
-        st.session_state.work_rows = [1]
-    if "work_obj_input" not in st.session_state:
-        st.session_state.work_obj_input = ""
-    if "work_audio_key" not in st.session_state:
-        st.session_state.work_audio_key = 0
-    if "mat_row_counter" not in st.session_state:
-        st.session_state.mat_row_counter = 1
-    if "mat_rows" not in st.session_state:
-        st.session_state.mat_rows = [1]
-    if "mat_obj_input" not in st.session_state:
-        st.session_state.mat_obj_input = ""
-    if "mat_audio_key" not in st.session_state:
-        st.session_state.mat_audio_key = 0
-    if "flash_msg" not in st.session_state:
-        st.session_state.flash_msg = ""
+            "Objektai": [],
+        },
+        "ocr_prefill": {},
+        "work_row_counter": 1,
+        "work_rows": [1],
+        "work_audio_key": 0,
+        "mat_row_counter": 1,
+        "mat_rows": [1],
+        "mat_audio_key": 0,
+        "flash_msg": "",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
 
 def load_records(sheet_name: str) -> pd.DataFrame:
@@ -227,10 +214,12 @@ def load_records(sheet_name: str) -> pd.DataFrame:
             ws = sh.worksheet(sheet_name)
             data = ws.get_all_records()
             return pd.DataFrame(data)
+        except gspread.WorksheetNotFound:
+            return pd.DataFrame()
         except Exception as exc:
             st.error(f"Nepavyko nuskaityti lapo „{sheet_name}“: {exc}")
             return pd.DataFrame()
-    return pd.DataFrame(st.session_state.local_db[sheet_name])
+    return pd.DataFrame(st.session_state.local_db.get(sheet_name, []))
 
 
 def append_record(sheet_name: str, row_dict: dict) -> bool:
@@ -263,58 +252,123 @@ def append_records_batch(sheet_name: str, rows: list[dict]) -> bool:
     return True
 
 
-def parse_waybill_ocr(image_file) -> dict:
-    if pytesseract is None:
-        return {"raw": "OCR biblioteka neįdiegta."}
-    img = Image.open(image_file)
-    img = ImageOps.exif_transpose(img).convert("L")
-    try:
-        text = pytesseract.image_to_string(img, lang="lit+eng")
-    except Exception:
-        text = pytesseract.image_to_string(img)
+def get_objects_list() -> list[str]:
+    objs = set()
+    df_obj = load_records("Objektai")
+    if not df_obj.empty and "Objektas" in df_obj.columns:
+        objs.update(str(x).strip() for x in df_obj["Objektas"].dropna() if str(x).strip())
 
-    nr_match = re.search(r"(?:Nr\.?|Serija|Važtaraštis)\s*[:#-]?\s*([A-Z0-9/-]{3,20})", text, re.IGNORECASE)
-    qty_match = re.search(r"(\d{1,3}[.,]\d{1,3})\s*(?:t\b|ton|kg|m3|m³)", text, re.IGNORECASE)
-    plate_match = re.search(r"\b([A-Z]{3}\s?\d{3})\b", text)
+    # Taip pat surenkam jau anksčiau įvestus objektus iš kitų lapų
+    for sheet in ("Vaztarasciai", "Atlikti_darbai", "Sunaudotos_medziagos"):
+        df = load_records(sheet)
+        if not df.empty and "Objektas" in df.columns:
+            objs.update(str(x).strip() for x in df["Objektas"].dropna() if str(x).strip())
 
-    qty_val = 0.0
-    if qty_match:
-        qty_str = qty_match.group(1).replace(",", ".")
+    return sorted(objs)
+
+
+def save_object_if_new(obj_name: str) -> None:
+    clean = obj_name.strip()
+    if not clean:
+        return
+    existing = get_objects_list()
+    if clean in existing:
+        return
+
+    sh = get_spreadsheet()
+    if sh is not None:
         try:
-            qty_val = float(qty_str)
-            if "kg" in qty_match.group(0).lower() and qty_val > 100:
-                qty_val = round(qty_val / 1000.0, 2)
-        except ValueError:
-            qty_val = 0.0
-
-    mat_guess = ""
-    for candidate in ("AC 11", "AC 16", "AC 22", "SMA 11", "0/32", "0/45", "0/16", "Emulsija", "Cementas"):
-        if candidate.lower() in text.lower():
-            mat_guess = candidate
-            break
-
-    return {
-        "raw": text.strip(),
-        "nr": nr_match.group(1) if nr_match else "",
-        "kiekis": qty_val,
-        "transportas": plate_match.group(1).replace(" ", "") if plate_match else "",
-        "medziaga": mat_guess,
-    }
+            try:
+                ws = sh.worksheet("Objektai")
+            except gspread.WorksheetNotFound:
+                ws = sh.add_worksheet(title="Objektai", rows=200, cols=2)
+                ws.append_row(["Objektas"])
+            ws.append_row([clean], value_input_option="USER_ENTERED")
+        except Exception:
+            pass
+    else:
+        st.session_state.local_db["Objektai"].append({"Objektas": clean})
 
 
-def parse_works_from_audio(audio_file) -> dict | None:
+def object_selector(key_prefix: str, objects_list: list[str], prefill: str = "") -> str:
+    options = ["— Pasirink objektą —"] + objects_list + ["➕ Naujas objektas..."]
+    sel_key = f"{key_prefix}_obj_sel"
+    new_key = f"{key_prefix}_obj_new"
+
+    if prefill and sel_key not in st.session_state:
+        if prefill in objects_list:
+            st.session_state[sel_key] = prefill
+        else:
+            st.session_state[sel_key] = "➕ Naujas objektas..."
+            st.session_state[new_key] = prefill
+
+    choice = st.selectbox("Objektas / gatvė", options, key=sel_key)
+    if choice == "➕ Naujas objektas...":
+        return st.text_input("Įrašyk naujo objekto pavadinimą", placeholder="Pvz., Utena, Aušros g.", key=new_key).strip()
+    if choice == "— Pasirink objektą —":
+        return ""
+    return choice
+
+
+def get_gemini_client():
     if genai is None or types is None:
         st.error("Trūksta `google-genai` bibliotekos (`requirements.txt`).")
         return None
     if "GEMINI_API_KEY" not in st.secrets:
         st.error("Nerastas `GEMINI_API_KEY` raktas Streamlit Secrets nustatymuose.")
         return None
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def parse_waybill_gemini(image_file) -> dict | None:
+    client = get_gemini_client()
+    if client is None:
+        return None
+
+    prompt = f"""
+    Išanalizuok lietuviško kelių statybos / asfalto / skaldos važtaraščio arba svėrimo kvito nuotrauką ir grąžink TIK validų JSON.
+    SVARBU: kiekį imk TIK NETO (grynąjį krovinio svorį, NE bruto ir NE tarą). Jei svoris nurodytas kilogramais (pvz. 18450 kg), paversk į tonas (18.45) ir nurodyk vnt "t".
+    Struktūra:
+    {{
+      "nr": "važtaraščio arba kvito numeris (jei matosi, kitaip '')",
+      "medziaga": "medžiagos pavadinimas ar mišinio markė, pvz. AC 11 surf, Skalda 0/32 (jei matosi, kitaip '')",
+      "kiekis": 0.0,
+      "vnt": "vienas iš {VNT_SARASAS}",
+      "transportas": "automobilio valstybinis numeris be tarpų, pvz. ABC123 (jei matosi, kitaip '')",
+      "objektas": "pristatymo vieta / objektas (jei matosi, kitaip '')",
+      "pastaba": "trumpa pastaba (pvz. tiekėjas ar temperatūra, jei matosi, kitaip '')"
+    }}
+    """
+
+    try:
+        img_bytes = image_file.getvalue()
+        mime_type = getattr(image_file, "type", None) or "image/jpeg"
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+            ],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        raw_text = (response.text or "").strip()
+        raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
+        return json.loads(raw_text)
+    except Exception as exc:
+        st.error(f"Nepavyko nuskaityti važtaraščio: {exc}")
+        return None
+
+
+def parse_works_from_audio(audio_file) -> dict | None:
+    client = get_gemini_client()
+    if client is None:
+        return None
 
     prompt = f"""
     Išklausyk lietuvišką kelių darbų vadovo balso įrašą apie atliktus darbus ir grąžink TIK validų JSON.
     Struktūra:
     {{
-      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip tuščia eilutė)",
+      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip '')",
       "darbai": [
         {{
           "darbo_tipas": "pasirink tiksliai vieną iš sąrašo {DARBU_SARASAS}, arba jei netinka – 'Kitas darbas'",
@@ -330,19 +384,12 @@ def parse_works_from_audio(audio_file) -> dict | None:
     """
 
     try:
-        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
         audio_bytes = audio_file.getvalue()
         mime_type = getattr(audio_file, "type", None) or "audio/wav"
-
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                prompt,
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-            ),
+            model=GEMINI_MODEL,
+            contents=[prompt, types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
         raw_text = (response.text or "").strip()
         raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
@@ -353,18 +400,15 @@ def parse_works_from_audio(audio_file) -> dict | None:
 
 
 def parse_materials_from_audio(audio_file) -> dict | None:
-    if genai is None or types is None:
-        st.error("Trūksta `google-genai` bibliotekos (`requirements.txt`).")
-        return None
-    if "GEMINI_API_KEY" not in st.secrets:
-        st.error("Nerastas `GEMINI_API_KEY` raktas Streamlit Secrets nustatymuose.")
+    client = get_gemini_client()
+    if client is None:
         return None
 
     prompt = f"""
     Išklausyk lietuvišką kelių darbų vadovo balso įrašą apie sunaudotas medžiagas ir grąžink TIK validų JSON.
     Struktūra:
     {{
-      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip tuščia eilutė)",
+      "objektas": "gatvė, kelias arba PK (jei paminėta, kitaip '')",
       "medziagos": [
         {{
           "medziaga": "pasirink tiksliai vieną iš sąrašo {MEDZIAGU_SARASAS}, arba jei netinka – 'Kita medžiaga'",
@@ -380,19 +424,12 @@ def parse_materials_from_audio(audio_file) -> dict | None:
     """
 
     try:
-        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
         audio_bytes = audio_file.getvalue()
         mime_type = getattr(audio_file, "type", None) or "audio/wav"
-
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                prompt,
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-            ),
+            model=GEMINI_MODEL,
+            contents=[prompt, types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
         raw_text = (response.text or "").strip()
         raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
@@ -400,6 +437,19 @@ def parse_materials_from_audio(audio_file) -> dict | None:
     except Exception as exc:
         st.error(f"Nepavyko atpažinti balso įrašo: {exc}")
         return None
+
+
+def apply_detected_object(key_prefix: str, detected_obj: str, objects_list: list[str]) -> None:
+    clean = (detected_obj or "").strip()
+    if not clean:
+        return
+    # Ieškom atitikmens esamame sąraše (be didžiųjų/mažųjų raidžių skirtumo)
+    for existing in objects_list:
+        if existing.lower() == clean.lower() or clean.lower() in existing.lower():
+            st.session_state[f"{key_prefix}_obj_sel"] = existing
+            return
+    st.session_state[f"{key_prefix}_obj_sel"] = "➕ Naujas objektas..."
+    st.session_state[f"{key_prefix}_obj_new"] = clean
 
 
 def go_to(page_name: str) -> None:
@@ -413,7 +463,7 @@ current_dt = now_lt()
 today_date = current_dt.date()
 today_str = current_dt.strftime("%Y-%m-%d")
 
-# --- PRADINIS EKRANAS (3 DIDELI MYGTUKAI) ---
+# --- PRADINIS EKRANAS ---
 if st.session_state.page == "home":
     st.title("🛣️ Kelių darbų knygutė")
     if sheets_connected:
@@ -428,6 +478,8 @@ if st.session_state.page == "home":
             go_to("darbai")
         if st.button("🧱 Sunaudotos medžiagos", use_container_width=True):
             go_to("medziagos")
+        if st.button("📊 Suvestinė / Ataskaita", use_container_width=True):
+            go_to("suvestine")
 
     df_v = load_records("Vaztarasciai")
     df_d = load_records("Atlikti_darbai")
@@ -448,7 +500,7 @@ if st.session_state.page == "home":
             v_sum = pd.to_numeric(v_today["Kiekis"], errors="coerce").fillna(0).sum()
             st.caption(f"Atvežta šiandien pagal važtaraščius: **{v_sum:.2f}** (bendras kiekis)")
 
-# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS ---
+# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS (GEMINI + DUBLIKATŲ APSAUGA) ---
 elif st.session_state.page == "vaztarasciai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -459,6 +511,8 @@ elif st.session_state.page == "vaztarasciai":
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
 
+    objects_list = get_objects_list()
+
     with st.container(border=True):
         src_mode = st.radio("Šaltinis", ["📷 Kamera", "📁 Įkelti nuotrauką"], horizontal=True)
         img_file = (
@@ -467,53 +521,79 @@ elif st.session_state.page == "vaztarasciai":
             else st.file_uploader("Pasirink važtaraščio nuotrauką", type=["jpg", "jpeg", "png"])
         )
 
-        if img_file is not None and st.button("🔍 Nuskaityti tekstą (OCR)", use_container_width=True):
-            with st.spinner("Nuskaitoma..."):
-                st.session_state.ocr_prefill = parse_waybill_ocr(img_file)
-            st.success("Nuskaityta – patikrink laukus apačioje.")
-
-        if st.session_state.ocr_prefill.get("raw"):
-            with st.expander("Rodyti pilną nuskaitytą tekstą"):
-                st.text(st.session_state.ocr_prefill["raw"])
-
-    pre = st.session_state.ocr_prefill
-    with st.container(border=True):
-        st.markdown("**Patikrink ir išsaugok važtaraštį**")
-        c_date, c_obj = st.columns([1, 2])
-        pasirinkta_data = c_date.date_input("Data", value=today_date, key="vaz_date")
-        objektas = c_obj.text_input("Objektas / gatvė", placeholder="Pvz., Utena, Aušros g.")
-        nr = st.text_input("Važtaraščio Nr.", value=pre.get("nr", ""))
-        medziaga = st.text_input("Medžiaga", value=pre.get("medziaga", ""), placeholder="Pvz., AC 11 surf, Skalda 0/32")
-        c1, c2 = st.columns(2)
-        kiekis = c1.number_input("Kiekis", min_value=0.0, value=float(pre.get("kiekis", 0.0)), step=0.1)
-        vnt = c2.selectbox("Vnt.", ["t", "m³", "m²", "vnt.", "l"])
-        transportas = st.text_input("Transportas / valst. nr.", value=pre.get("transportas", ""))
-        pastaba = st.text_input("Pastaba", placeholder="Nebūtina")
-
-        if st.button("💾 Išsaugoti važtaraštį", type="primary", use_container_width=True):
-            row = {
-                "Data": pasirinkta_data.strftime("%Y-%m-%d"),
-                "Laikas": now_lt().strftime("%H:%M"),
-                "Objektas": objektas.strip(),
-                "Vaztarascio_nr": nr.strip(),
-                "Medziaga": medziaga.strip(),
-                "Kiekis": kiekis,
-                "Vnt": vnt,
-                "Transportas": transportas.strip(),
-                "Pastaba": pastaba.strip(),
-            }
-            if append_record("Vaztarasciai", row):
-                st.session_state.ocr_prefill = {}
-                st.session_state.flash_msg = "Važtaraštis išsaugotas."
+        if img_file is not None and st.button("✨ Nuskaityti važtaraštį (Gemini)", use_container_width=True):
+            with st.spinner("Analizuojama nuotrauka..."):
+                parsed = parse_waybill_gemini(img_file)
+            if parsed:
+                st.session_state.ocr_prefill = parsed
+                if parsed.get("objektas"):
+                    apply_detected_object("vaz", parsed["objektas"], objects_list)
+                st.session_state.flash_msg = "Važtaraštis nuskaitytas – patikrink laukus apačioje."
                 st.rerun()
 
+    pre = st.session_state.ocr_prefill
     df_v = load_records("Vaztarasciai")
+
+    with st.container(border=True):
+        st.markdown("**Patikrink ir išsaugok važtaraštį**")
+        pasirinkta_data = st.date_input("Data", value=today_date, key="vaz_date")
+        objektas = object_selector("vaz", objects_list)
+
+        nr = st.text_input("Važtaraščio Nr.", value=str(pre.get("nr", "")))
+        medziaga = st.text_input("Medžiaga", value=str(pre.get("medziaga", "")), placeholder="Pvz., AC 11 surf, Skalda 0/32")
+        c1, c2 = st.columns(2)
+        try:
+            pre_qty = float(pre.get("kiekis", 0.0))
+        except (TypeError, ValueError):
+            pre_qty = 0.0
+        kiekis = c1.number_input("Kiekis (NETO)", min_value=0.0, value=max(0.0, pre_qty), step=0.1)
+        pre_vnt = pre.get("vnt", "t")
+        vnt_idx = VNT_SARASAS.index(pre_vnt) if pre_vnt in VNT_SARASAS else 0
+        vnt = c2.selectbox("Vnt.", VNT_SARASAS, index=vnt_idx)
+        transportas = st.text_input("Transportas / valst. nr.", value=str(pre.get("transportas", "")))
+        pastaba = st.text_input("Pastaba", value=str(pre.get("pastaba", "")), placeholder="Nebūtina")
+
+        # Dublikatų patikra
+        date_str = pasirinkta_data.strftime("%Y-%m-%d")
+        is_duplicate = False
+        if nr.strip() and not df_v.empty and {"Data", "Vaztarascio_nr"}.issubset(df_v.columns):
+            same_day = df_v[df_v["Data"].astype(str) == date_str]
+            is_duplicate = same_day["Vaztarascio_nr"].astype(str).str.strip().str.lower().eq(nr.strip().lower()).any()
+
+        allow_dup = False
+        if is_duplicate:
+            st.warning(f"⚠️ Važtaraštis Nr. **{nr.strip()}** datai **{date_str}** jau yra išsaugotas!")
+            allow_dup = st.checkbox("Vis tiek išsaugoti (tai ne dublikatas)")
+
+        if st.button("💾 Išsaugoti važtaraštį", type="primary", use_container_width=True):
+            if is_duplicate and not allow_dup:
+                st.error("Išsaugojimas sustabdytas – pažymėk varnelę, jei tikrai nori įrašyti dar kartą.")
+            elif kiekis <= 0:
+                st.warning("Įvesk kiekį didesnį nei 0.")
+            else:
+                save_object_if_new(objektas)
+                row = {
+                    "Data": date_str,
+                    "Laikas": now_lt().strftime("%H:%M"),
+                    "Objektas": objektas,
+                    "Vaztarascio_nr": nr.strip(),
+                    "Medziaga": medziaga.strip(),
+                    "Kiekis": kiekis,
+                    "Vnt": vnt,
+                    "Transportas": transportas.strip(),
+                    "Pastaba": pastaba.strip(),
+                }
+                if append_record("Vaztarasciai", row):
+                    st.session_state.ocr_prefill = {}
+                    st.session_state.flash_msg = "Važtaraštis išsaugotas."
+                    st.rerun()
+
     if not df_v.empty:
         with st.container(border=True):
             st.markdown("**Paskutiniai važtaraščiai**")
             st.dataframe(df_v.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS (SU BALSO ĮVEDIMU + IŠTRYNIMU) ---
+# --- 2. ATLIKTŲ DARBŲ ĮVEDIMAS ---
 elif st.session_state.page == "darbai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -523,6 +603,8 @@ elif st.session_state.page == "darbai":
     if st.session_state.flash_msg:
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
+
+    objects_list = get_objects_list()
 
     with st.container(border=True):
         st.markdown("**🎙️ Diktuoti atliktus darbus balsu**")
@@ -537,7 +619,7 @@ elif st.session_state.page == "darbai":
                     parsed = parse_works_from_audio(audio_val)
                 if parsed:
                     if parsed.get("objektas"):
-                        st.session_state.work_obj_input = str(parsed["objektas"]).strip()
+                        apply_detected_object("work", parsed["objektas"], objects_list)
                     darbai_list = parsed.get("darbai") or []
                     if darbai_list:
                         new_ids = []
@@ -577,13 +659,8 @@ elif st.session_state.page == "darbai":
                 st.rerun()
 
     with st.container(border=True):
-        c_date, c_obj = st.columns([1, 2])
-        pasirinkta_data = c_date.date_input("Data", value=today_date, key="work_date")
-        objektas = c_obj.text_input(
-            "Objektas / gatvė / PK",
-            placeholder="Pvz., Kelias 111, PK 4+200",
-            key="work_obj_input",
-        )
+        pasirinkta_data = st.date_input("Data", value=today_date, key="work_date")
+        objektas = object_selector("work", objects_list)
 
     collected_works = []
     for idx, rid in enumerate(st.session_state.work_rows):
@@ -623,14 +700,14 @@ elif st.session_state.page == "darbai":
         if not valid_works:
             st.warning("Įvesk bent vieną darbą su kiekiu didesniu nei 0.")
         else:
+            save_object_if_new(objektas)
             now_time = now_lt().strftime("%H:%M")
             date_str = pasirinkta_data.strftime("%Y-%m-%d")
-            obj_str = objektas.strip()
             rows_to_save = [
                 {
                     "Data": date_str,
                     "Laikas": now_time,
-                    "Objektas": obj_str,
+                    "Objektas": objektas,
                     "Darbo_tipas": item["Darbo_tipas"],
                     "Kiekis": item["Kiekis"],
                     "Vnt": item["Vnt"],
@@ -650,7 +727,7 @@ elif st.session_state.page == "darbai":
             st.markdown("**Paskutiniai atlikti darbai**")
             st.dataframe(df_d.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
-# --- 3. SUNAUDOTOS MEDŽIAGOS (SU BALSO ĮVEDIMU + IŠTRYNIMU) ---
+# --- 3. SUNAUDOTOS MEDŽIAGOS ---
 elif st.session_state.page == "medziagos":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -660,6 +737,8 @@ elif st.session_state.page == "medziagos":
     if st.session_state.flash_msg:
         st.success(st.session_state.flash_msg)
         st.session_state.flash_msg = ""
+
+    objects_list = get_objects_list()
 
     with st.container(border=True):
         st.markdown("**🎙️ Diktuoti sunaudotas medžiagas balsu**")
@@ -674,7 +753,7 @@ elif st.session_state.page == "medziagos":
                     parsed = parse_materials_from_audio(mat_audio_val)
                 if parsed:
                     if parsed.get("objektas"):
-                        st.session_state.mat_obj_input = str(parsed["objektas"]).strip()
+                        apply_detected_object("mat", parsed["objektas"], objects_list)
                     medz_list = parsed.get("medziagos") or []
                     if medz_list:
                         new_ids = []
@@ -714,13 +793,8 @@ elif st.session_state.page == "medziagos":
                 st.rerun()
 
     with st.container(border=True):
-        c_date, c_obj = st.columns([1, 2])
-        pasirinkta_data = c_date.date_input("Data", value=today_date, key="mat_date")
-        objektas = c_obj.text_input(
-            "Objektas / gatvė",
-            placeholder="Pvz., Utena, Aušros g.",
-            key="mat_obj_input",
-        )
+        pasirinkta_data = st.date_input("Data", value=today_date, key="mat_date")
+        objektas = object_selector("mat", objects_list)
 
     collected_rows = []
     for idx, rid in enumerate(st.session_state.mat_rows):
@@ -760,14 +834,14 @@ elif st.session_state.page == "medziagos":
         if not valid_items:
             st.warning("Įvesk bent vieną medžiagą su kiekiu didesniu nei 0.")
         else:
+            save_object_if_new(objektas)
             now_time = now_lt().strftime("%H:%M")
             date_str = pasirinkta_data.strftime("%Y-%m-%d")
-            obj_str = objektas.strip()
             rows_to_save = [
                 {
                     "Data": date_str,
                     "Laikas": now_time,
-                    "Objektas": obj_str,
+                    "Objektas": objektas,
                     "Medziaga": item["Medziaga"],
                     "Kiekis": item["Kiekis"],
                     "Vnt": item["Vnt"],
@@ -786,3 +860,84 @@ elif st.session_state.page == "medziagos":
         with st.container(border=True):
             st.markdown("**Paskutiniai medžiagų įrašai**")
             st.dataframe(df_m.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
+
+# --- 4. FILTRUOJAMA SUVESTINĖ / ATASKAITA ---
+elif st.session_state.page == "suvestine":
+    if st.button("← Atgal į pradžią", use_container_width=True):
+        go_to("home")
+
+    st.subheader("📊 Suvestinė / Ataskaita")
+
+    objects_list = get_objects_list()
+    first_of_month = today_date.replace(day=1)
+
+    with st.container(border=True):
+        sel_obj = st.selectbox("Objektas", ["Visi objektai"] + objects_list)
+        c1, c2 = st.columns(2)
+        d_from = c1.date_input("Data nuo", value=first_of_month, key="rep_from")
+        d_to = c2.date_input("Data iki", value=today_date, key="rep_to")
+
+    def filter_df(df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty or "Data" not in df.columns:
+            return pd.DataFrame()
+        out = df.copy()
+        out["_dt"] = pd.to_datetime(out["Data"], errors="coerce").dt.date
+        out = out[(out["_dt"] >= d_from) & (out["_dt"] <= d_to)]
+        if sel_obj != "Visi objektai" and "Objektas" in out.columns:
+            out = out[out["Objektas"].astype(str).str.strip() == sel_obj]
+        return out.drop(columns=["_dt"])
+
+    df_v = filter_df(load_records("Vaztarasciai"))
+    df_d = filter_df(load_records("Atlikti_darbai"))
+    df_m = filter_df(load_records("Sunaudotos_medziagos"))
+
+    # 1. Atvežtos medžiagos (Važtaraščiai)
+    with st.container(border=True):
+        st.markdown("**📄 Atvežta pagal važtaraščius**")
+        if df_v.empty:
+            st.caption("Įrašų pasirinktam laikotarpiui nėra.")
+        else:
+            df_v["Kiekis"] = pd.to_numeric(df_v["Kiekis"], errors="coerce").fillna(0)
+            sum_v = df_v.groupby(["Medziaga", "Vnt"], as_index=False)["Kiekis"].sum()
+            st.dataframe(sum_v, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Atsisiųsti važtaraščius (CSV)",
+                df_v.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"vaztarasciai_{d_from}_{d_to}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+    # 2. Atlikti darbai
+    with st.container(border=True):
+        st.markdown("**🛠️ Atlikti darbai**")
+        if df_d.empty:
+            st.caption("Įrašų pasirinktam laikotarpiui nėra.")
+        else:
+            df_d["Kiekis"] = pd.to_numeric(df_d["Kiekis"], errors="coerce").fillna(0)
+            sum_d = df_d.groupby(["Darbo_tipas", "Vnt"], as_index=False)["Kiekis"].sum()
+            st.dataframe(sum_d, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Atsisiųsti atliktus darbus (CSV)",
+                df_d.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"atlikti_darbai_{d_from}_{d_to}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+    # 3. Sunaudotos medžiagos
+    with st.container(border=True):
+        st.markdown("**🧱 Sunaudotos medžiagos**")
+        if df_m.empty:
+            st.caption("Įrašų pasirinktam laikotarpiui nėra.")
+        else:
+            df_m["Kiekis"] = pd.to_numeric(df_m["Kiekis"], errors="coerce").fillna(0)
+            sum_m = df_m.groupby(["Medziaga", "Vnt"], as_index=False)["Kiekis"].sum()
+            st.dataframe(sum_m, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Atsisiųsti sunaudotas medžiagas (CSV)",
+                df_m.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"sunaudotos_medziagos_{d_from}_{d_to}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
