@@ -329,7 +329,7 @@ def parse_works_from_audio(audio_file) -> dict | None:
         mime_type = getattr(audio_file, "type", None) or "audio/wav"
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[
                 prompt,
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
