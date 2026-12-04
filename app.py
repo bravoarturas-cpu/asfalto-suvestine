@@ -1,7 +1,7 @@
 import base64
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -63,6 +63,15 @@ def now_lt() -> datetime:
         return datetime.now(ZoneInfo("Europe/Vilnius"))
     except Exception:
         return datetime.now(timezone(timedelta(hours=2)))
+
+
+def parse_iso_date(val: str, fallback: date) -> date:
+    if not val:
+        return fallback
+    try:
+        return datetime.strptime(str(val).strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return fallback
 
 
 def get_base64_image() -> str | None:
@@ -305,16 +314,19 @@ def parse_waybill_gemini(image_file) -> dict | None:
 
     prompt = f"""
     Išanalizuok lietuviško kelių statybos / asfalto / skaldos važtaraščio arba svėrimo kvito nuotrauką ir grąžink TIK validų JSON.
-    SVARBU: kiekį imk TIK NETO (grynąjį krovinio svorį, NE bruto ir NE tarą). Jei svoris nurodytas kilogramais (pvz. 18450 kg), paversk į tonas (18.45) ir nurodyk vnt "t".
+    SVARBU:
+    1) Kiekį imk TIK NETO (grynąjį krovinio svorį, NE bruto ir NE tarą). Jei svoris kilogramais (pvz. 27380 kg), paversk į tonas (27.38) ir nurodyk vnt "t".
+    2) Datą paversk į ISO formatą "YYYY-MM-DD" (atkreipk dėmesį, kad svėrimo kvituose data dažnai būna amerikietišku formatu MM/DD/YYYY, pvz. 11/26/2026 -> 2026-11-26).
     Struktūra:
     {{
-      "nr": "važtaraščio arba kvito numeris (jei matosi, kitaip '')",
-      "medziaga": "medžiagos pavadinimas ar mišinio markė, pvz. AC 11 surf, Skalda 0/32 (jei matosi, kitaip '')",
+      "data": "YYYY-MM-DD (jei matosi kvite, kitaip '')",
+      "nr": "važtaraščio arba svėrimo numeris (jei matosi, kitaip '')",
+      "medziaga": "medžiagos pavadinimas ar mišinio markė, pvz. AC 16 PD B 70/100, Skalda 0/32 (jei matosi, kitaip '')",
       "kiekis": 0.0,
       "vnt": "vienas iš {VNT_SARASAS}",
-      "transportas": "automobilio valstybinis numeris be tarpų, pvz. ABC123 (jei matosi, kitaip '')",
-      "objektas": "pristatymo vieta / objektas (jei matosi, kitaip '')",
-      "pastaba": "trumpa pastaba (pvz. tiekėjas ar temperatūra, jei matosi, kitaip '')"
+      "transportas": "automobilio valstybinis numeris be tarpų, pvz. NBN954 (jei matosi, kitaip '')",
+      "objektas": "iškrovimo / pristatymo vieta (jei matosi, kitaip '')",
+      "pastaba": "trumpa pastaba, pvz. vežėjas (jei matosi, kitaip '')"
     }}
     """
     try:
@@ -442,7 +454,7 @@ if st.session_state.page == "home":
             v_sum = pd.to_numeric(v_today["Kiekis"], errors="coerce").fillna(0).sum()
             st.caption(f"Atvežta šiandien pagal važtaraščius: **{v_sum:.2f}** (bendras kiekis)")
 
-# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS (KELIŲ NUOTRAUKŲ ĮKĖLIMAS + GEMINI) ---
+# --- 1. VAŽTARAŠČIŲ SKAITYTUVAS (KELIŲ NUOTRAUKŲ ĮKĖLIMAS + DATA + DUBLIKATAI) ---
 elif st.session_state.page == "vaztarasciai":
     if st.button("← Atgal į pradžią", use_container_width=True):
         go_to("home")
@@ -484,6 +496,7 @@ elif st.session_state.page == "vaztarasciai":
                     if not first_obj and parsed.get("objektas"):
                         first_obj = str(parsed["objektas"]).strip()
 
+                    st.session_state[f"vaz_date_{rid}"] = parse_iso_date(parsed.get("data", ""), today_date)
                     st.session_state[f"vaz_nr_{rid}"] = str(parsed.get("nr", "")).strip()
                     st.session_state[f"vaz_mat_{rid}"] = str(parsed.get("medziaga", "")).strip()
                     try:
@@ -499,7 +512,6 @@ elif st.session_state.page == "vaztarasciai":
             if new_ids:
                 if first_obj:
                     apply_detected_object("vaz", first_obj, objects_list)
-                # Jei pirma eilutė buvo tuščia, pakeičiam; jei jau buvo duomenų, pridedam prie esamų
                 if len(st.session_state.vaz_rows) == 1:
                     first_id = st.session_state.vaz_rows[0]
                     if not st.session_state.get(f"vaz_nr_{first_id}") and st.session_state.get(f"vaz_qty_{first_id}", 0.0) == 0.0:
@@ -515,17 +527,21 @@ elif st.session_state.page == "vaztarasciai":
     df_v = load_records("Vaztarasciai")
 
     with st.container(border=True):
-        pasirinkta_data = st.date_input("Data", value=today_date, key="vaz_date")
         objektas = object_selector("vaz", objects_list)
 
-    date_str = pasirinkta_data.strftime("%Y-%m-%d")
-    existing_nrs_today = set()
+    # Surenkam jau esamus (Data, Vaztarascio_nr) iš Google Sheets
+    existing_pairs = set()
     if not df_v.empty and {"Data", "Vaztarascio_nr"}.issubset(df_v.columns):
-        same_day = df_v[df_v["Data"].astype(str) == date_str]
-        existing_nrs_today = set(same_day["Vaztarascio_nr"].astype(str).str.strip().str.lower())
+        for _, r in df_v.iterrows():
+            d_val = str(r["Data"]).strip()
+            nr_val = str(r["Vaztarascio_nr"]).strip().lower()
+            if nr_val:
+                existing_pairs.add((d_val, nr_val))
 
     collected_vaz = []
+    seen_in_batch = set()
     has_unconfirmed_dup = False
+
     for idx, rid in enumerate(st.session_state.vaz_rows):
         with st.container(border=True):
             h_col, del_col = st.columns([5, 1])
@@ -535,23 +551,37 @@ elif st.session_state.page == "vaztarasciai":
                     st.session_state.vaz_rows.remove(rid)
                     st.rerun()
 
-            nr = st.text_input("Važtaraščio Nr.", key=f"vaz_nr_{rid}")
-            medziaga = st.text_input("Medžiaga", placeholder="Pvz., AC 11 surf, Skalda 0/32", key=f"vaz_mat_{rid}")
+            d_col, nr_col = st.columns(2)
+            row_date = d_col.date_input("Data", value=today_date, key=f"vaz_date_{rid}")
+            nr = nr_col.text_input("Važtaraščio Nr.", key=f"vaz_nr_{rid}")
+            medziaga = st.text_input("Medžiaga", placeholder="Pvz., AC 16 PD B 70/100", key=f"vaz_mat_{rid}")
             c1, c2 = st.columns(2)
             kiekis = c1.number_input("Kiekis (NETO)", min_value=0.0, value=0.0, step=0.1, key=f"vaz_qty_{rid}")
             vnt = c2.selectbox("Vnt.", VNT_SARASAS, key=f"vaz_vnt_{rid}")
             transportas = st.text_input("Transportas / valst. nr.", key=f"vaz_tr_{rid}")
             pastaba = st.text_input("Pastaba", placeholder="Nebūtina", key=f"vaz_note_{rid}")
 
-            is_dup = bool(nr.strip()) and nr.strip().lower() in existing_nrs_today
-            if is_dup:
-                st.warning(f"⚠️ Nr. **{nr.strip()}** datai **{date_str}** jau yra lentelėje!")
+            row_date_str = row_date.strftime("%Y-%m-%d")
+            nr_clean = nr.strip()
+            pair_key = (row_date_str, nr_clean.lower())
+
+            dup_reason = ""
+            if nr_clean:
+                if pair_key in existing_pairs:
+                    dup_reason = f"⚠️ Nr. **{nr_clean}** datai **{row_date_str}** jau yra lentelėje!"
+                elif pair_key in seen_in_batch:
+                    dup_reason = f"⚠️ Dublikatas šiame pakete: Nr. **{nr_clean}** ({row_date_str}) jau yra aukščiau!"
+                seen_in_batch.add(pair_key)
+
+            if dup_reason:
+                st.warning(dup_reason)
                 if not st.checkbox("Vis tiek išsaugoti šį įrašą", key=f"vaz_dup_ok_{rid}"):
                     has_unconfirmed_dup = True
 
             collected_vaz.append(
                 {
-                    "Vaztarascio_nr": nr.strip(),
+                    "Data": row_date_str,
+                    "Vaztarascio_nr": nr_clean,
                     "Medziaga": medziaga.strip(),
                     "Kiekis": kiekis,
                     "Vnt": vnt,
@@ -568,7 +598,7 @@ elif st.session_state.page == "vaztarasciai":
     if st.button("💾 Išsaugoti visus važtaraščius", type="primary", use_container_width=True):
         valid_vaz = [r for r in collected_vaz if r["Kiekis"] > 0]
         if has_unconfirmed_dup:
-            st.error("Yra nepatvirtintų dublikatų – ištrink pasikartojantį arba pažymėk varnelę.")
+            st.error("Yra nepatvirtintų dublikatų – ištrink pasikartojantį (❌) arba pažymėk varnelę.")
         elif not valid_vaz:
             st.warning("Įvesk bent vieną važtaraštį su kiekiu didesniu nei 0.")
         else:
@@ -576,7 +606,7 @@ elif st.session_state.page == "vaztarasciai":
             now_time = now_lt().strftime("%H:%M")
             rows_to_save = [
                 {
-                    "Data": date_str,
+                    "Data": r["Data"],
                     "Laikas": now_time,
                     "Objektas": objektas,
                     "Vaztarascio_nr": r["Vaztarascio_nr"],
