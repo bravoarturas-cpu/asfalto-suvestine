@@ -2,19 +2,24 @@ import io
 import json
 import re
 import time
+from datetime import date, datetime
 import altair as alt
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageEnhance, ImageOps
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="Asfalto važtaraščių suvestinė",
+    page_title="Kelių darbų knygutė ir asfalto suvestinė",
     page_icon="🛣️",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
+# --- Standartinės lentelių struktūros ---
 STULPELIAI = [
     "Failas",
     "Svėrimo Nr.",
@@ -27,15 +32,88 @@ STULPELIAI = [
     "Tara (t)",
     "Bruto (t)",
     "Neto (t)",
+    "Prastova (min)",
     "Prastova / Pastabos",
+    "DI tikimybė (%)",
     "Patikra",
 ]
 
-# --- Frezuoto ir duobėto asfalto grafinis dizainas (CSS + inline SVG) ---
+DARBU_STULPELIAI = [
+    "Data",
+    "Objektas",
+    "Darbas",
+    "Kiekis",
+    "Mato vnt.",
+    "Darbuotojų sk.",
+    "Prastova",
+    "Prastovos priežastis / Pastabos",
+]
+
+MEDZIAGU_STULPELIAI = [
+    "Data",
+    "Objektas",
+    "Medžiaga",
+    "Kiekis",
+    "Mato vnt.",
+    "Šaltinis",
+    "Pastabos",
+]
+
+# --- Nuasmenintas numatytasis objektų sąrašas (kiekvienas naudotojas gali pasikeisti šoninėje juostoje) ---
+NUMATYTIEJI_OBJEKTAI = [
+    "Objektas Nr. 1 (Miesto gatvė)",
+    "Objektas Nr. 2 (Kvartalo remontas)",
+    "Rajoninis kelias Nr. 1",
+    "Žvyrkelio ruožas Nr. 1",
+    "Pralaidų ir nuovažų remontas",
+]
+
+# --- Universalus kelių priežiūros ir remonto darbų klasifikatorius (pavadinimas -> mato vnt.) ---
+DARBU_KLASIFIKATORIUS = {
+    "Asfalto dangų frezavimas": "m²",
+    "Asfalto dangų ruošimas (valymas, gruntavimas)": "m²",
+    "Išlyginamieji asfalto sluoksniai": "m²",
+    "Kiti asfalto sluoksniai": "m²",
+    "Prieborčių asfaltavimas": "m²",
+    "Kelio bortų įrengimas": "m",
+    "Vejos bortų įrengimas": "m",
+    "Ardymo darbai – bortai": "vnt.",
+    "Ardymo darbai – plytelės, trinkelės": "m²",
+    "Ardymo darbai – asfalto dangos": "m²",
+    "Trinkelių, plytelių dangų įrengimas": "m²",
+    "Šulinių remontas ar naujų įrengimas": "vnt.",
+    "Pralaidų d600–d1500 įrengimas": "m",
+    "Pralaidų nuovažose įrengimas": "vnt.",
+    "Lietaus ar kitų vamzdynų įrengimas": "m",
+    "Nuovažų įrengimas": "vnt.",
+    "Žvyro dangų įrengimas": "m²",
+    "Griovių kasimas": "m",
+    "Gruntų planiravimas, vejų įrengimas": "m²",
+    "Kitas darbas (įvesti ranka)": "vnt.",
+}
+
+# --- Universalus nurašomų medžiagų katalogas (pavadinimas -> mato vnt.) ---
+MEDZIAGU_KATALOGAS = {
+    "Betonas C16/20 (bortams / pamatams)": "m³",
+    "Skalda 0/45": "t",
+    "Skalda 0/32": "t",
+    "Žvyras / smėlis pasluoksniui": "m³",
+    "Kelio bortai (15×30×100)": "vnt.",
+    "Vejos bortai (8×20×100)": "vnt.",
+    "Pralaidų vamzdis (Ø400–Ø600)": "m",
+    "Pralaidų vamzdis (Ø600–Ø1500)": "m",
+    "Geotekstilė": "m²",
+    "Bitumo emulsija": "kg",
+    "Šulinio žiedas / reguliavimo žiedas": "vnt.",
+    "Trinkelės / plytelės": "m²",
+    "Frezuotas asfaltas (pajamavimui / išvežimui)": "t",
+    "Kita medžiaga (įvesti ranka)": "vnt.",
+}
+
+# --- Frezuoto asfalto ir kelių inžinerijos grafinis dizainas (CSS + inline SVG) ---
 st.markdown(
     """
     <style>
-    /* Pagrindinis darbinis fonas: šviesus nufrezuoto pagrindo raštas su subtiliomis frezos vagelėmis */
     [data-testid="stAppViewContainer"] {
         background-color: #E5E7EB;
         background-image:
@@ -50,7 +128,6 @@ st.markdown(
             radial-gradient(ellipse 320px 170px at 14% 78%, rgba(30, 41, 59, 0.045) 0%, transparent 70%);
     }
 
-    /* Kairė šoninė juosta: tamsus frezuotas asfaltas */
     [data-testid="stSidebar"] {
         background-color: #1B1F26;
         background-image:
@@ -71,7 +148,9 @@ st.markdown(
         color: #F1F5F9 !important;
     }
 
-    [data-testid="stSidebar"] input {
+    [data-testid="stSidebar"] input,
+    [data-testid="stSidebar"] textarea,
+    [data-testid="stSidebar"] [data-baseweb="select"] > div {
         background-color: #272D37 !important;
         color: #FFFFFF !important;
         border: 1px solid #475569 !important;
@@ -92,7 +171,6 @@ st.markdown(
         background-color: #475569 !important;
     }
 
-    /* Viršutinė antraštė: nufrezuota kelio danga su išfrezuotos duobės kontūru ir geltona kelio juosta */
     .asphalt-banner {
         position: relative;
         overflow: hidden;
@@ -109,10 +187,10 @@ st.markdown(
             radial-gradient(rgba(148, 163, 184, 0.05) 1px, transparent 0);
         background-size: 100% 100%, 14px 14px, 21px 21px;
         background-position: 0 0, 0 0, 7px 7px;
-        padding: 1.5rem 1.8rem;
+        padding: 1.4rem 1.8rem;
         border-radius: 14px;
         color: #F8FAFC;
-        margin-bottom: 1.25rem;
+        margin-bottom: 1.15rem;
         border: 1px solid #334155;
         border-bottom: 5px dashed #F59E0B;
         box-shadow: 0 10px 24px rgba(15, 23, 42, 0.22);
@@ -120,10 +198,10 @@ st.markdown(
 
     .pothole-art {
         position: absolute;
-        right: -15px;
-        top: -15px;
-        width: 260px;
-        height: 155px;
+        right: -12px;
+        top: -12px;
+        width: 270px;
+        height: 160px;
         opacity: 0.55;
         pointer-events: none;
     }
@@ -132,9 +210,9 @@ st.markdown(
         position: relative;
         z-index: 2;
         margin: 0;
-        font-size: 1.85rem;
+        font-size: 1.75rem;
         font-weight: 800;
-        letter-spacing: 0.3px;
+        letter-spacing: 0.25px;
         color: #FFFFFF;
         text-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
     }
@@ -142,38 +220,54 @@ st.markdown(
     .asphalt-banner p {
         position: relative;
         z-index: 2;
-        margin: 0.45rem 0 0 0;
+        margin: 0.4rem 0 0 0;
         color: #CBD5E1;
-        font-size: 0.98rem;
-        max-width: 780px;
+        font-size: 0.95rem;
+        max-width: 840px;
+    }
+
+    .badge-row {
+        position: relative;
+        z-index: 2;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        margin-bottom: 0.55rem;
     }
 
     .road-badge {
-        position: relative;
-        z-index: 2;
         display: inline-block;
         background-color: #F59E0B;
         color: #111827;
         font-weight: 700;
-        font-size: 0.75rem;
+        font-size: 0.72rem;
         text-transform: uppercase;
-        letter-spacing: 0.8px;
+        letter-spacing: 0.75px;
         padding: 0.2rem 0.65rem;
         border-radius: 5px;
-        margin-bottom: 0.55rem;
     }
 
-    /* Metrikų kortelės kaip kelio borteliai su geltonu akcentu */
+    .road-badge-dark {
+        display: inline-block;
+        background-color: rgba(15, 118, 110, 0.35);
+        border: 1px solid #14B8A6;
+        color: #99F6E4;
+        font-weight: 600;
+        font-size: 0.72rem;
+        letter-spacing: 0.4px;
+        padding: 0.18rem 0.6rem;
+        border-radius: 5px;
+    }
+
     div[data-testid="stMetric"] {
         background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%);
         border: 1px solid #CBD5E1;
         border-left: 5px solid #F59E0B;
-        padding: 0.9rem 1.05rem;
+        padding: 0.85rem 1rem;
         border-radius: 10px;
         box-shadow: 0 3px 8px rgba(15, 23, 42, 0.07);
     }
 
-    /* Pagrindinis veiksmo mygtukas */
     button[kind="primary"] {
         background-color: #D97706 !important;
         border: 1px solid #B45309 !important;
@@ -188,7 +282,7 @@ st.markdown(
     .road-divider {
         border: none;
         border-top: 3px dashed #94A3B8;
-        margin: 1.2rem 0;
+        margin: 1.15rem 0;
     }
     </style>
     """,
@@ -209,9 +303,13 @@ st.markdown(
             <circle cx="130" cy="92" r="2.8" fill="#334155"/>
             <circle cx="96" cy="85" r="2" fill="#475569"/>
         </svg>
-        <div class="road-badge">Kelių tiesybos ir remonto kontrolė</div>
-        <h1>🛣️ Asfalto važtaraščių ir logistikos suvestinė</h1>
-        <p>Automatizuotas svėrimo čekių nuskaitymas, svorių bei dublikatų kontrolė, rankraštinių prastovų atpažinimas ir Excel ataskaitos.</p>
+        <div class="badge-row">
+            <span class="road-badge">Universalus įrankis kelių darbų vadovams</span>
+            <span class="road-badge-dark">Čekių DI + Darbų užrašų knygutė</span>
+            <span class="road-badge-dark">6 lapų Excel su formulėmis</span>
+        </div>
+        <h1>🛣️ Kelių darbų užrašų knygutė ir asfalto suvestinė</h1>
+        <p>Automatizuotas svėrimo čekių nuskaitymas, greitas dienos darbų fiksavimas, medžiagų nurašymų kontrolė, logistikos grafikai ir paruoštos dienos ataskaitos.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -222,8 +320,26 @@ if "duomenys" not in st.session_state:
     st.session_state.duomenys = []
 if "apdoroti_failai" not in st.session_state:
     st.session_state.apdoroti_failai = set()
+if "darbai_knygute" not in st.session_state:
+    st.session_state.darbai_knygute = []
+if "medziagos_knygute" not in st.session_state:
+    st.session_state.medziagos_knygute = []
+if "telemetrija" not in st.session_state:
+    st.session_state.telemetrija = []
 if "pranesimas" not in st.session_state:
     st.session_state.pranesimas = ""
+if "editor_versija" not in st.session_state:
+    st.session_state.editor_versija = 0
+if "knygutes_versija" not in st.session_state:
+    st.session_state.knygutes_versija = 0
+if "objektu_tekstas" not in st.session_state:
+    st.session_state.objektu_tekstas = "\n".join(NUMATYTIEJI_OBJEKTAI)
+
+
+# --- Pagalbinės funkcijos ---
+def gauti_objektu_sarasa() -> list[str]:
+    eilutes = [e.strip() for e in str(st.session_state.objektu_tekstas or "").splitlines() if e.strip()]
+    return list(dict.fromkeys(eilutes)) if eilutes else list(NUMATYTIEJI_OBJEKTAI)
 
 
 def normalizuoti_data(tekstas) -> str:
@@ -246,146 +362,466 @@ def isvalyti_teksta(reiksme) -> str:
     return "" if t.lower() in ("nan", "none", "nat") else t
 
 
-def ikelti_is_excel(xlsx_failas) -> tuple[int, int]:
+def skaiciuoti_prastova_min(pastaba: str, di_min=None) -> int:
     try:
-        df_xlsx = pd.read_excel(xlsx_failas, sheet_name="Vaztarasciai")
-    except Exception:
-        xlsx_failas.seek(0)
-        df_xlsx = pd.read_excel(xlsx_failas, sheet_name=0)
-
-    if df_xlsx.empty:
-        return 0, 0
-
-    for stulp in STULPELIAI:
-        if stulp not in df_xlsx.columns:
-            df_xlsx[stulp] = 0.0 if "(t)" in stulp else ""
-
-    prideta = 0
-    praleista = 0
-
-    for _, eil in df_xlsx.iterrows():
-        failo_pav = isvalyti_teksta(eil.get("Failas", ""))
-        nr = isvalyti_teksta(eil.get("Svėrimo Nr.", ""))
-        auto = isvalyti_teksta(eil.get("Auto Nr.", "")).upper()
-
-        # Atmetame apatinę "VISO:" sumos eilutę ir tuščias eilutes
-        if failo_pav.upper().startswith("VISO"):
-            continue
-        if not failo_pav and not nr and not auto:
-            continue
-
-        tara = round(float(pd.to_numeric(eil.get("Tara (t)", 0), errors="coerce") or 0.0), 3)
-        bruto = round(float(pd.to_numeric(eil.get("Bruto (t)", 0), errors="coerce") or 0.0), 3)
-        neto = round(float(pd.to_numeric(eil.get("Neto (t)", 0), errors="coerce") or 0.0), 3)
-        data = normalizuoti_data(eil.get("Data", ""))
-        laikas = isvalyti_teksta(eil.get("Laikas", ""))
-
-        jau_yra = any(
-            (nr and e["Svėrimo Nr."] == nr)
-            or (failo_pav and e["Failas"] == failo_pav and e["Neto (t)"] == neto)
-            for e in st.session_state.duomenys
-        )
-        if jau_yra:
-            praleista += 1
-            continue
-
-        st.session_state.duomenys.append({
-            "Failas": failo_pav or f"excel_irasas_{len(st.session_state.duomenys) + 1}",
-            "Svėrimo Nr.": nr,
-            "Data": data,
-            "Laikas": laikas,
-            "Auto Nr.": auto,
-            "Vežėjas": isvalyti_teksta(eil.get("Vežėjas", "")),
-            "Objektas": isvalyti_teksta(eil.get("Objektas", "")),
-            "Mišinys": isvalyti_teksta(eil.get("Mišinys", "")),
-            "Tara (t)": tara,
-            "Bruto (t)": bruto,
-            "Neto (t)": neto,
-            "Prastova / Pastabos": isvalyti_teksta(eil.get("Prastova / Pastabos", "")),
-            "Patikra": isvalyti_teksta(eil.get("Patikra", "")) or "✅ OK",
-        })
-        if failo_pav:
-            st.session_state.apdoroti_failai.add(failo_pav)
-        prideta += 1
-
-    return prideta, praleista
-
-
-# --- Šoninė juosta ---
-with st.sidebar:
-    st.header("⚙️ Objekto nustatymai")
-    objektas = st.text_input("Objekto pavadinimas", placeholder="Pvz., Vyžuonų g., Utena")
-    dienos_planas = st.number_input("Dienos planas (t)", min_value=0.0, value=0.0, step=10.0)
-
-    with st.expander("📂 Pratęsti pamainą (.xlsx)"):
-        st.caption("Įkelk anksčiau atsisiųstą Excel failą – programa atkurs įrašus ir leis pridėti naujus čekius.")
-        excel_failas = st.file_uploader(
-            "Pasirink .xlsx suvestinę",
-            type=["xlsx"],
-            key="excel_pamainos_tesimas",
-        )
-        if excel_failas is not None:
-            if st.button("📥 Užkrauti į suvestinę", use_container_width=True):
-                try:
-                    prideta, praleista = ikelti_is_excel(excel_failas)
-                    if prideta > 0:
-                        papild = f" (praleista dublikatų: {praleista})" if praleista else ""
-                        st.session_state.pranesimas = f"Atkurta pamainos įrašų iš Excel: {prideta}{papild}."
-                    elif praleista > 0:
-                        st.session_state.pranesimas = "Visi šio Excel failo įrašai jau yra dabartinėje suvestinėje."
-                    else:
-                        st.session_state.pranesimas = "Excel faile tinkamų įrašų nerasta."
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Nepavyko perskaityti Excel failo: {e}")
-
-    api_key = ""
-    try:
-        api_key = st.secrets["GEMINI_API_KEY"]
+        if di_min is not None and float(di_min) > 0:
+            return int(round(float(di_min)))
     except Exception:
         pass
 
-    if not api_key:
-        st.divider()
-        api_key = st.text_input(
-            "Gemini API raktas",
-            type="password",
-            help="Įvesk raktą arba išsaugok jį Streamlit Secrets nustatymuose.",
+    tekstas = str(pastaba or "")
+    m = re.search(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})", tekstas)
+    if m:
+        h1, m1, h2, m2 = map(int, m.groups())
+        if 0 <= h1 <= 23 and 0 <= h2 <= 23 and 0 <= m1 <= 59 and 0 <= m2 <= 59:
+            skirtumas = (h2 * 60 + m2) - (h1 * 60 + m1)
+            if skirtumas < 0:
+                skirtumas += 24 * 60
+            return skirtumas
+    return 0
+
+
+def ivertinti_eilutes_patikra(
+    bruto: float,
+    tara: float,
+    neto: float,
+    pastabos: str,
+    dublikatas: bool,
+    pasitikejimas: int = 100,
+) -> str:
+    ispejimai = []
+    if bruto > 0 and tara > 0 and abs((bruto - tara) - neto) > 0.05:
+        ispejimai.append(f"⚠️ Nesutampa ({bruto:.2f}-{tara:.2f}={bruto - tara:.2f})")
+    if neto <= 0 or neto > 45:
+        ispejimai.append("⚠️ Įtartinas Neto")
+    if dublikatas:
+        ispejimai.append("🔁 Galimas dublikatas")
+    if pastabos:
+        ispejimai.append("📝 Prastova / pastaba")
+    if 0 < pasitikejimas < 85:
+        ispejimai.append(f"🔎 Žemas DI tiksl. ({pasitikejimas}%)")
+    return ", ".join(ispejimai) if ispejimai else "✅ OK"
+
+
+def skaiciuoti_tiekimo_tarpus(df_in: pd.DataFrame) -> pd.DataFrame:
+    d = df_in.copy()
+    d["_dt"] = pd.to_datetime(
+        d["Data"].astype(str).str.strip() + " " + d["Laikas"].astype(str).str.strip(),
+        errors="coerce",
+    )
+    d = d.sort_values(by=["_dt", "Data", "Laikas"], na_position="last").reset_index(drop=True)
+    d["Tarpas (min)"] = d["_dt"].diff().dt.total_seconds().div(60).round(0)
+    d["Tarpas (min)"] = d["Tarpas (min)"].fillna(0).astype(int)
+    d.loc[d["Tarpas (min)"] < 0, "Tarpas (min)"] = 0
+    return d
+
+
+def anonimizuoti_duomenis(df_in: pd.DataFrame) -> pd.DataFrame:
+    d = df_in.copy()
+    if "Auto Nr." in d.columns:
+        d["Auto Nr."] = d["Auto Nr."].astype(str).apply(
+            lambda x: re.sub(r"([A-Z]{2,3})\d{2,3}", r"\1***", x)
         )
-
-    with st.expander("🛠️ Techniniai nustatymai"):
-        modelio_pav = st.text_input("Pagrindinis DI modelis", value="gemini-3.5-flash-lite").strip()
-        st.caption("Esant apkrovai programa automatiškai persijungia į 3.1-flash-lite arba 3.7-flash.")
-
-    st.divider()
-    st.markdown("**🎓 Projekto komanda:**\n- Artūras Baltuška\n- *(vieta kitiems komandos nariams)*")
+    return d
 
 
-def apdoroti_paveiksleli(failas, blankus_rezimas: bool = False) -> Image.Image:
+def apskaiciuoti_normatyvines_medziagas(
+    data_str: str,
+    objektas_pav: str,
+    darbas: str,
+    kiekis: float,
+    normos: dict,
+) -> list[dict]:
+    """Sugeneruoja orientacines nurašomas medžiagas pagal pasirinktą darbą ir išeigos normas."""
+    if kiekis <= 0:
+        return []
+    rez = []
+    d_low = darbas.lower()
+
+    if "kelio bort" in d_low and "ardym" not in d_low:
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Kelio bortai (15×30×100)", "Kiekis": round(kiekis, 1), "Mato vnt.": "vnt.",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Pagal: {darbas} ({kiekis:g} m)",
+        })
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Betonas C16/20 (bortams / pamatams)", "Kiekis": round(kiekis * normos["kelio_borto_betonas"], 2), "Mato vnt.": "m³",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Norma {normos['kelio_borto_betonas']:.3f} m³/m",
+        })
+    elif "vejos bort" in d_low and "ardym" not in d_low:
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Vejos bortai (8×20×100)", "Kiekis": round(kiekis, 1), "Mato vnt.": "vnt.",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Pagal: {darbas} ({kiekis:g} m)",
+        })
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Betonas C16/20 (bortams / pamatams)", "Kiekis": round(kiekis * normos["vejos_borto_betonas"], 2), "Mato vnt.": "m³",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Norma {normos['vejos_borto_betonas']:.3f} m³/m",
+        })
+    elif "frezavim" in d_low:
+        turis_m3 = kiekis * (normos["frezavimo_gylis_cm"] / 100.0)
+        frezatas_t = round(turis_m3 * normos["frezato_tankis"], 2)
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Frezuotas asfaltas (pajamavimui / išvežimui)", "Kiekis": frezatas_t, "Mato vnt.": "t",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Gylis {normos['frezavimo_gylis_cm']:.1f} cm, ρ={normos['frezato_tankis']:.2f} t/m³",
+        })
+    elif "pralaid" in d_low and "d600" in d_low:
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Pralaidų vamzdis (Ø600–Ø1500)", "Kiekis": round(kiekis, 2), "Mato vnt.": "m",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Pagal: {darbas}",
+        })
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Žvyras / smėlis pasluoksniui", "Kiekis": round(kiekis * normos["pralaidos_smelis"], 2), "Mato vnt.": "m³",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Norma {normos['pralaidos_smelis']:.2f} m³/m",
+        })
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Geotekstilė", "Kiekis": round(kiekis * normos["pralaidos_geotekstile"], 1), "Mato vnt.": "m²",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Norma {normos['pralaidos_geotekstile']:.1f} m²/m",
+        })
+    elif "pralaid" in d_low and "nuovaž" in d_low:
+        vamzdis_m = round(kiekis * 6.0, 1)
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Pralaidų vamzdis (Ø400–Ø600)", "Kiekis": vamzdis_m, "Mato vnt.": "m",
+            "Šaltinis": "Norma (auto)", "Pastabos": "Orientac. 6 m vienai nuovažai",
+        })
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Žvyras / smėlis pasluoksniui", "Kiekis": round(vamzdis_m * 0.45, 2), "Mato vnt.": "m³",
+            "Šaltinis": "Norma (auto)", "Pastabos": "Pasluoksnis ir apibėrimas",
+        })
+    elif "ruošimas" in d_low or "gruntavim" in d_low:
+        rez.append({
+            "Data": data_str, "Objektas": objektas_pav,
+            "Medžiaga": "Bitumo emulsija", "Kiekis": round(kiekis * normos["emulsijos_norma"], 1), "Mato vnt.": "kg",
+            "Šaltinis": "Norma (auto)", "Pastabos": f"Norma {normos['emulsijos_norma']:.2f} kg/m²",
+        })
+
+    return rez
+
+
+def sujungti_medziagas_nurasymui(asfalto_df: pd.DataFrame, knygutes_medz_df: pd.DataFrame) -> pd.DataFrame:
+    """Sujungia rankines/normatyvines knygutės medžiagas su 1 skirtuke nuskaitytu asfaltu."""
+    dalys = []
+    if not knygutes_medz_df.empty:
+        km = knygutes_medz_df.copy()
+        km["Kiekis"] = pd.to_numeric(km["Kiekis"], errors="coerce").fillna(0.0)
+        dalys.append(km[MEDZIAGU_STULPELIAI])
+
+    if not asfalto_df.empty and "Neto (t)" in asfalto_df.columns:
+        ad = asfalto_df.copy()
+        ad["Neto (t)"] = pd.to_numeric(ad["Neto (t)"], errors="coerce").fillna(0.0)
+        ad["Objektas_norm"] = ad["Objektas"].astype(str).str.strip().replace("", "Nenurodytas objektas")
+        ad["Misinys_norm"] = ad["Mišinys"].astype(str).str.strip().replace("", "Asfalto mišinys")
+        ad["Data_norm"] = ad["Data"].astype(str).str.strip().replace("", date.today().isoformat())
+        sugr = (
+            ad.groupby(["Data_norm", "Objektas_norm", "Misinys_norm"], as_index=False)["Neto (t)"]
+            .agg(Kiekis="sum", Reisai="count")
+        )
+        asfalto_eil = pd.DataFrame({
+            "Data": sugr["Data_norm"],
+            "Objektas": sugr["Objektas_norm"],
+            "Medžiaga": sugr["Misinys_norm"],
+            "Kiekis": sugr["Kiekis"].round(3),
+            "Mato vnt.": "t",
+            "Šaltinis": "Asfalto čekiai (auto)",
+            "Pastabos": sugr["Reisai"].apply(lambda r: f"Automatiškai iš {r} važtaraščių"),
+        })
+        dalys.append(asfalto_eil)
+
+    if not dalys:
+        return pd.DataFrame(columns=MEDZIAGU_STULPELIAI)
+    return pd.concat(dalys, ignore_index=True)
+
+
+def ikelti_is_excel(xlsx_failas) -> tuple[int, int, int, int]:
+    """Atkuria ir asfalto važtaraščius, ir darbų užrašų knygutės bei medžiagų įrašus be dublikatų."""
+    prideta_cek = 0
+    praleista_cek = 0
+    prideta_darb = 0
+    prideta_medz = 0
+
+    xl = pd.ExcelFile(xlsx_failas)
+    lapai = xl.sheet_names
+
+    # 1. Važtaraščiai
+    cek_lapas = "Vaztarasciai" if "Vaztarasciai" in lapai else (lapai[0] if lapai else None)
+    if cek_lapas:
+        df_xlsx = pd.read_excel(xl, sheet_name=cek_lapas)
+        if not df_xlsx.empty and ("Neto (t)" in df_xlsx.columns or "Svėrimo Nr." in df_xlsx.columns):
+            for stulp in STULPELIAI:
+                if stulp not in df_xlsx.columns:
+                    df_xlsx[stulp] = 0.0 if "(t)" in stulp else (0 if stulp in ("Prastova (min)", "DI tikimybė (%)") else "")
+            for _, eil in df_xlsx.iterrows():
+                failo_pav = isvalyti_teksta(eil.get("Failas", ""))
+                nr = isvalyti_teksta(eil.get("Svėrimo Nr.", ""))
+                auto = isvalyti_teksta(eil.get("Auto Nr.", "")).upper()
+                if failo_pav.upper().startswith("VISO"):
+                    continue
+                if not failo_pav and not nr and not auto:
+                    continue
+
+                tara = round(float(pd.to_numeric(eil.get("Tara (t)", 0), errors="coerce") or 0.0), 3)
+                bruto = round(float(pd.to_numeric(eil.get("Bruto (t)", 0), errors="coerce") or 0.0), 3)
+                neto = round(float(pd.to_numeric(eil.get("Neto (t)", 0), errors="coerce") or 0.0), 3)
+                data_s = normalizuoti_data(eil.get("Data", ""))
+                laikas = isvalyti_teksta(eil.get("Laikas", ""))
+                pastabos = isvalyti_teksta(eil.get("Prastova / Pastabos", ""))
+                prastova_min = skaiciuoti_prastova_min(pastabos, pd.to_numeric(eil.get("Prastova (min)", 0), errors="coerce"))
+                tikimybe = int(pd.to_numeric(eil.get("DI tikimybė (%)", 100), errors="coerce") or 100)
+
+                jau_yra = any(
+                    (nr and e["Svėrimo Nr."] == nr)
+                    or (failo_pav and e["Failas"] == failo_pav and abs(float(e["Neto (t)"]) - neto) < 0.001)
+                    for e in st.session_state.duomenys
+                )
+                if jau_yra:
+                    praleista_cek += 1
+                    continue
+
+                st.session_state.duomenys.append({
+                    "Failas": failo_pav or f"excel_irasas_{len(st.session_state.duomenys) + 1}",
+                    "Svėrimo Nr.": nr,
+                    "Data": data_s,
+                    "Laikas": laikas,
+                    "Auto Nr.": auto,
+                    "Vežėjas": isvalyti_teksta(eil.get("Vežėjas", "")),
+                    "Objektas": isvalyti_teksta(eil.get("Objektas", "")),
+                    "Mišinys": isvalyti_teksta(eil.get("Mišinys", "")),
+                    "Tara (t)": tara,
+                    "Bruto (t)": bruto,
+                    "Neto (t)": neto,
+                    "Prastova (min)": prastova_min,
+                    "Prastova / Pastabos": pastabos,
+                    "DI tikimybė (%)": tikimybe,
+                    "Patikra": isvalyti_teksta(eil.get("Patikra", "")) or "✅ OK",
+                })
+                if failo_pav:
+                    st.session_state.apdoroti_failai.add(failo_pav)
+                prideta_cek += 1
+
+    # 2. Dienos darbai (užrašų knygutė)
+    if "Dienos_darbai" in lapai:
+        df_d = pd.read_excel(xl, sheet_name="Dienos_darbai")
+        for _, eil in df_d.iterrows():
+            darb = isvalyti_teksta(eil.get("Darbas", ""))
+            obj = isvalyti_teksta(eil.get("Objektas", ""))
+            if not darb or darb.upper().startswith("VISO") or isvalyti_teksta(eil.get("Data", "")).upper().startswith("VISO"):
+                continue
+            data_s = normalizuoti_data(eil.get("Data", ""))
+            kiekis = round(float(pd.to_numeric(eil.get("Kiekis", 0), errors="coerce") or 0.0), 3)
+            vnt = isvalyti_teksta(eil.get("Mato vnt.", ""))
+            darbuot = int(pd.to_numeric(eil.get("Darbuotojų sk.", 0), errors="coerce") or 0)
+            prast = isvalyti_teksta(eil.get("Prastova", "NE")) or "NE"
+            past = isvalyti_teksta(eil.get("Prastovos priežastis / Pastabos", ""))
+
+            jau_yra = any(
+                e["Data"] == data_s and e["Objektas"] == obj and e["Darbas"] == darb and abs(float(e["Kiekis"]) - kiekis) < 0.001
+                for e in st.session_state.darbai_knygute
+            )
+            if not jau_yra:
+                st.session_state.darbai_knygute.append({
+                    "Data": data_s, "Objektas": obj, "Darbas": darb,
+                    "Kiekis": kiekis, "Mato vnt.": vnt, "Darbuotojų sk.": darbuot,
+                    "Prastova": prast, "Prastovos priežastis / Pastabos": past,
+                })
+                prideta_darb += 1
+
+    # 3. Medžiagų nurašymas (tik ne asfalto auto eilutės, kad nesidubliuotų su čekiais)
+    if "Medziagu_nurasymas" in lapai:
+        df_m = pd.read_excel(xl, sheet_name="Medziagu_nurasymas")
+        for _, eil in df_m.iterrows():
+            medz = isvalyti_teksta(eil.get("Medžiaga", ""))
+            saltinis = isvalyti_teksta(eil.get("Šaltinis", ""))
+            if not medz or medz.upper().startswith("VISO") or isvalyti_teksta(eil.get("Data", "")).upper().startswith("VISO"):
+                continue
+            if "Asfalto čekiai" in saltinis:
+                continue
+            data_s = normalizuoti_data(eil.get("Data", ""))
+            obj = isvalyti_teksta(eil.get("Objektas", ""))
+            kiekis = round(float(pd.to_numeric(eil.get("Kiekis", 0), errors="coerce") or 0.0), 3)
+            vnt = isvalyti_teksta(eil.get("Mato vnt.", ""))
+            past = isvalyti_teksta(eil.get("Pastabos", ""))
+
+            jau_yra = any(
+                e["Data"] == data_s and e["Objektas"] == obj and e["Medžiaga"] == medz and abs(float(e["Kiekis"]) - kiekis) < 0.001
+                for e in st.session_state.medziagos_knygute
+            )
+            if not jau_yra:
+                st.session_state.medziagos_knygute.append({
+                    "Data": data_s, "Objektas": obj, "Medžiaga": medz,
+                    "Kiekis": kiekis, "Mato vnt.": vnt, "Šaltinis": saltinis or "Excel",
+                    "Pastabos": past,
+                })
+                prideta_medz += 1
+
+    st.session_state.editor_versija += 1
+    st.session_state.knygutes_versija += 1
+    return prideta_cek, praleista_cek, prideta_darb, prideta_medz
+
+
+def ikelti_demo_realus():
+    """3 nuasmeninti testiniai čekiai (66,04 t) — atitinka ataskaitos eksperimentą."""
+    obj1 = gauti_objektu_sarasa()[0]
+    pavyzdziai = [
+        {
+            "Failas": "cekis2.jpg", "Svėrimo Nr.": "2734/2026", "Data": "2026-06-10", "Laikas": "08:16",
+            "Auto Nr.": "AAA190", "Vežėjas": "Vežėjas A (Įmonės transportas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 14.16, "Bruto (t)": 26.68, "Neto (t)": 12.52,
+            "Prastova (min)": 0, "Prastova / Pastabos": "", "DI tikimybė (%)": 99, "Patikra": "✅ OK",
+        },
+        {
+            "Failas": "cekis3.jpg", "Svėrimo Nr.": "2740/2026", "Data": "2026-06-10", "Laikas": "09:11",
+            "Auto Nr.": "BBB192/PP653", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 14.08, "Bruto (t)": 40.74, "Neto (t)": 26.66,
+            "Prastova (min)": 150, "Prastova / Pastabos": "Obj. Pr. 9:50–12:20", "DI tikimybė (%)": 97,
+            "Patikra": "📝 Prastova / pastaba",
+        },
+        {
+            "Failas": "cekis1.jpg", "Svėrimo Nr.": "2741/2026", "Data": "2026-06-10", "Laikas": "09:20",
+            "Auto Nr.": "CCC038/PP841", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 13.86, "Bruto (t)": 40.72, "Neto (t)": 26.86,
+            "Prastova (min)": 270, "Prastova / Pastabos": "Prastova įsikrovime 10:00–14:30", "DI tikimybė (%)": 98,
+            "Patikra": "📝 Prastova / pastaba",
+        },
+    ]
+    st.session_state.duomenys = pavyzdziai
+    st.session_state.apdoroti_failai = {p["Failas"] for p in pavyzdziai}
+    st.session_state.telemetrija = [
+        {"Failas": "cekis1.jpg", "Modelis": "gemini-3.5-flash-lite", "Trukmė (s)": 2.4, "Dydis (KB)": 214, "Režimas": "Standartinis", "DI tikimybė (%)": 98, "Pastaba (XAI)": "Sujungta 50/70 eilutė, atpažintas mėlynas tušinukas"},
+        {"Failas": "cekis2.jpg", "Modelis": "gemini-3.5-flash-lite", "Trukmė (s)": 2.1, "Dydis (KB)": 198, "Režimas": "Standartinis", "DI tikimybė (%)": 99, "Pastaba (XAI)": "Švarus čekis, Bruto-Tara tikslus"},
+        {"Failas": "cekis3.jpg", "Modelis": "gemini-3.5-flash-lite", "Trukmė (s)": 2.4, "Dydis (KB)": 226, "Režimas": "Standartinis", "DI tikimybė (%)": 97, "Pastaba (XAI)": "Atpažinta rankraštinė prastova paraštėje"},
+    ]
+    st.session_state.editor_versija += 1
+
+
+def ikelti_demo_pamaina():
+    """Nuasmenintas 7 reisų pamainos scenarijus su 2 mišiniais, spragomis ir 1 svorio įspėjimu."""
+    obj1 = gauti_objektu_sarasa()[0]
+    pavyzdziai = [
+        {
+            "Failas": "pamaina_01.jpg", "Svėrimo Nr.": "2734/2026", "Data": "2026-06-10", "Laikas": "08:16",
+            "Auto Nr.": "AAA190", "Vežėjas": "Vežėjas A (Įmonės transportas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 16 AS B 50/70", "Tara (t)": 14.16, "Bruto (t)": 26.68, "Neto (t)": 12.52,
+            "Prastova (min)": 0, "Prastova / Pastabos": "", "DI tikimybė (%)": 99, "Patikra": "✅ OK",
+        },
+        {
+            "Failas": "pamaina_02.jpg", "Svėrimo Nr.": "2740/2026", "Data": "2026-06-10", "Laikas": "08:42",
+            "Auto Nr.": "BBB192/PP653", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 16 AS B 50/70", "Tara (t)": 14.08, "Bruto (t)": 40.74, "Neto (t)": 26.66,
+            "Prastova (min)": 0, "Prastova / Pastabos": "", "DI tikimybė (%)": 98, "Patikra": "✅ OK",
+        },
+        {
+            "Failas": "pamaina_03.jpg", "Svėrimo Nr.": "2741/2026", "Data": "2026-06-10", "Laikas": "09:11",
+            "Auto Nr.": "CCC038/PP841", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 13.86, "Bruto (t)": 40.72, "Neto (t)": 26.86,
+            "Prastova (min)": 150, "Prastova / Pastabos": "Obj. Pr. 9:50–12:20", "DI tikimybė (%)": 97,
+            "Patikra": "📝 Prastova / pastaba",
+        },
+        {
+            "Failas": "pamaina_04.jpg", "Svėrimo Nr.": "2748/2026", "Data": "2026-06-10", "Laikas": "10:15",
+            "Auto Nr.": "AAA190", "Vežėjas": "Vežėjas A (Įmonės transportas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 14.18, "Bruto (t)": 27.30, "Neto (t)": 13.12,
+            "Prastova (min)": 0, "Prastova / Pastabos": "", "DI tikimybė (%)": 99, "Patikra": "✅ OK",
+        },
+        {
+            "Failas": "pamaina_05.jpg", "Svėrimo Nr.": "2752/2026", "Data": "2026-06-10", "Laikas": "10:48",
+            "Auto Nr.": "DDD412/PP209", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 14.22, "Bruto (t)": 40.50, "Neto (t)": 26.28,
+            "Prastova (min)": 90, "Prastova / Pastabos": "Prastova bazėje 11:00–12:30", "DI tikimybė (%)": 96,
+            "Patikra": "📝 Prastova / pastaba",
+        },
+        {
+            "Failas": "pamaina_06.jpg", "Svėrimo Nr.": "2760/2026", "Data": "2026-06-10", "Laikas": "12:10",
+            "Auto Nr.": "BBB192/PP653", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 14.10, "Bruto (t)": 40.90, "Neto (t)": 25.80,
+            "Prastova (min)": 0, "Prastova / Pastabos": "Blankus termopopierius (patikrinti)", "DI tikimybė (%)": 78,
+            "Patikra": "⚠️ Nesutampa (40.90-14.10=26.80), 📝 Prastova / pastaba, 🔎 Žemas DI tiksl. (78%)",
+        },
+        {
+            "Failas": "pamaina_07.jpg", "Svėrimo Nr.": "2764/2026", "Data": "2026-06-10", "Laikas": "12:38",
+            "Auto Nr.": "CCC038/PP841", "Vežėjas": "Vežėjas B (Rangovas)", "Objektas": obj1,
+            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70", "Tara (t)": 13.90, "Bruto (t)": 40.64, "Neto (t)": 26.74,
+            "Prastova (min)": 0, "Prastova / Pastabos": "", "DI tikimybė (%)": 99, "Patikra": "✅ OK",
+        },
+    ]
+    st.session_state.duomenys = pavyzdziai
+    st.session_state.apdoroti_failai = {p["Failas"] for p in pavyzdziai}
+    st.session_state.telemetrija = [
+        {"Failas": "pamaina_01.jpg", "Modelis": "gemini-3.5-flash-lite", "Trukmė (s)": 2.1, "Dydis (KB)": 195, "Režimas": "Standartinis", "DI tikimybė (%)": 99, "Pastaba (XAI)": "Aiškus spausdintas čekis"},
+        {"Failas": "pamaina_03.jpg", "Modelis": "gemini-3.5-flash-lite", "Trukmė (s)": 2.5, "Dydis (KB)": 221, "Režimas": "Standartinis", "DI tikimybė (%)": 97, "Pastaba (XAI)": "Ištraukta rankraštinė prastova 150 min."},
+        {"Failas": "pamaina_06.jpg", "Modelis": "gemini-3.1-flash-lite (atsarg.)", "Trukmė (s)": 2.8, "Dydis (KB)": 268, "Režimas": "Blankaus čekio", "DI tikimybė (%)": 78, "Pastaba (XAI)": "Pažymėtas Bruto-Tara nesutapimas (-1,00 t) patikrai"},
+    ]
+    st.session_state.editor_versija += 1
+
+
+def ikelti_demo_knygute():
+    """Nuasmenintas kelių dienų užrašų knygutės pavyzdys su bortais, frezavimu, pralaidomis ir nurašymais."""
+    obj_sar = gauti_objektu_sarasa()
+    obj1 = obj_sar[0]
+    obj2 = obj_sar[1] if len(obj_sar) > 1 else "Objektas Nr. 2 (Kvartalo remontas)"
+    obj3 = obj_sar[2] if len(obj_sar) > 2 else "Rajoninis kelias Nr. 1"
+
+    st.session_state.darbai_knygute = [
+        {"Data": "2026-06-09", "Objektas": obj1, "Darbas": "Asfalto dangų frezavimas", "Kiekis": 480.0, "Mato vnt.": "m²", "Darbuotojų sk.": 3, "Prastova": "NE", "Prastovos priežastis / Pastabos": "Vid. gylis 5 cm, išvežta į bazę"},
+        {"Data": "2026-06-09", "Objektas": obj1, "Darbas": "Kelio bortų įrengimas", "Kiekis": 46.0, "Mato vnt.": "m", "Darbuotojų sk.": 4, "Prastova": "NE", "Prastovos priežastis / Pastabos": "Dešinė gatvės pusė, PK 0+20–0+66"},
+        {"Data": "2026-06-10", "Objektas": obj2, "Darbas": "Vejos bortų įrengimas", "Kiekis": 38.0, "Mato vnt.": "m", "Darbuotojų sk.": 4, "Prastova": "Buvo", "Prastovos priežastis / Pastabos": "Laukta betono maišyklės 45 min."},
+        {"Data": "2026-06-10", "Objektas": obj2, "Darbas": "Šulinių remontas ar naujų įrengimas", "Kiekis": 3.0, "Mato vnt.": "vnt.", "Darbuotojų sk.": 2, "Prastova": "NE", "Prastovos priežastis / Pastabos": "Pakelti į projektinį aukštį"},
+        {"Data": "2026-06-10", "Objektas": obj3, "Darbas": "Pralaidų d600–d1500 įrengimas", "Kiekis": 12.0, "Mato vnt.": "m", "Darbuotojų sk.": 3, "Prastova": "NE", "Prastovos priežastis / Pastabos": "Ø600 vamzdis + 2 antgaliai"},
+    ]
+    st.session_state.medziagos_knygute = [
+        {"Data": "2026-06-09", "Objektas": obj1, "Medžiaga": "Frezuotas asfaltas (pajamavimui / išvežimui)", "Kiekis": 52.8, "Mato vnt.": "t", "Šaltinis": "Norma (auto)", "Pastabos": "480 m² × 5 cm"},
+        {"Data": "2026-06-09", "Objektas": obj1, "Medžiaga": "Kelio bortai (15×30×100)", "Kiekis": 46.0, "Mato vnt.": "vnt.", "Šaltinis": "Knygutė", "Pastabos": "Panaudota faktiškai"},
+        {"Data": "2026-06-09", "Objektas": obj1, "Medžiaga": "Betonas C16/20 (bortams / pamatams)", "Kiekis": 2.8, "Mato vnt.": "m³", "Šaltinis": "Knygutė", "Pastabos": "Bortų pamatui ir atramai"},
+        {"Data": "2026-06-10", "Objektas": obj2, "Medžiaga": "Vejos bortai (8×20×100)", "Kiekis": 38.0, "Mato vnt.": "vnt.", "Šaltinis": "Knygutė", "Pastabos": "Kvartalo šaligatvis"},
+        {"Data": "2026-06-10", "Objektas": obj2, "Medžiaga": "Betonas C16/20 (bortams / pamatams)", "Kiekis": 1.4, "Mato vnt.": "m³", "Šaltinis": "Knygutė", "Pastabos": "Vejos bortams ir šuliniams"},
+        {"Data": "2026-06-10", "Objektas": obj3, "Medžiaga": "Pralaidų vamzdis (Ø600–Ø1500)", "Kiekis": 12.0, "Mato vnt.": "m", "Šaltinis": "Knygutė", "Pastabos": "2 sekcijos po 6 m"},
+        {"Data": "2026-06-10", "Objektas": obj3, "Medžiaga": "Žvyras / smėlis pasluoksniui", "Kiekis": 8.5, "Mato vnt.": "m³", "Šaltinis": "Knygutė", "Pastabos": "Pralaidos pagrindas ir apibėrimas"},
+        {"Data": "2026-06-10", "Objektas": obj3, "Medžiaga": "Geotekstilė", "Kiekis": 48.0, "Mato vnt.": "m²", "Šaltinis": "Knygutė", "Pastabos": "Apvyniojimui ir atskyrimui"},
+        {"Data": "2026-06-10", "Objektas": obj3, "Medžiaga": "Skalda 0/45", "Kiekis": 18.0, "Mato vnt.": "t", "Šaltinis": "Knygutė", "Pastabos": "Viršutinis pagrindo sluoksnis"},
+    ]
+    st.session_state.knygutes_versija += 1
+
+
+# --- Vaizdų paruošimas ir DI funkcijos ---
+def apdoroti_paveiksleli(failas, vaizdo_rezimas: str) -> tuple[Image.Image, Image.Image]:
     failas.seek(0)
-    img = Image.open(failas)
-    img = ImageOps.exif_transpose(img).convert("RGB")
-    maks_dydis = (2000, 2000) if blankus_rezimas else (1800, 1800)
-    img.thumbnail(maks_dydis)
+    orig = Image.open(failas)
+    orig = ImageOps.exif_transpose(orig).convert("RGB")
+    img = orig.copy()
 
-    if blankus_rezimas:
-        # Ištraukiame kontrastą ir prigesiname peršviestą baltą termopopierių, išlaikant spalvas (pvz., mėlyną tušinuką)
+    if vaizdo_rezimas == "blankus":
+        img.thumbnail((2000, 2000))
         img = ImageOps.autocontrast(img, cutoff=1)
         img = ImageEnhance.Brightness(img).enhance(0.92)
         img = ImageEnhance.Contrast(img).enhance(1.55)
         img = ImageEnhance.Sharpness(img).enhance(2.0)
+    elif vaizdo_rezimas == "taupus":
+        img.thumbnail((1150, 1150))
+        img = ImageEnhance.Contrast(img).enhance(1.15)
+        img = ImageEnhance.Sharpness(img).enhance(1.25)
+    else:
+        img.thumbnail((1800, 1800))
 
-    return img
+    return orig, img
 
 
-def paruosti_nuotrauka(failas, blankus_rezimas: bool = False) -> bytes:
-    img = apdoroti_paveiksleli(failas, blankus_rezimas=blankus_rezimas)
+def paruosti_nuotrauka(failas, vaizdo_rezimas: str) -> tuple[bytes, int]:
+    _, img = apdoroti_paveiksleli(failas, vaizdo_rezimas=vaizdo_rezimas)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=92 if blankus_rezimas else 88)
-    return buf.getvalue()
+    kokybe = 92 if vaizdo_rezimas == "blankus" else (72 if vaizdo_rezimas == "taupus" else 88)
+    img.save(buf, format="JPEG", quality=kokybe, optimize=True)
+    baitai = buf.getvalue()
+    return baitai, round(len(baitai) / 1024)
 
 
-def iskviesti_modeli(client, nuotraukos_dalis, uzklausa: str, modelis: str) -> str:
+def iskviesti_modeli(client, turinys, modelis: str) -> str:
     paskutine_klaida = None
     for rezimas in ("minimal", "budget0", "default"):
         try:
@@ -400,7 +836,7 @@ def iskviesti_modeli(client, nuotraukos_dalis, uzklausa: str, modelis: str) -> s
 
             atsakas = client.models.generate_content(
                 model=modelis,
-                contents=[nuotraukos_dalis, uzklausa],
+                contents=turinys,
                 config=types.GenerateContentConfig(**baze),
             )
             return (atsakas.text or "").strip()
@@ -419,41 +855,11 @@ def iskviesti_modeli(client, nuotraukos_dalis, uzklausa: str, modelis: str) -> s
     raise paskutine_klaida
 
 
-def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str, blankus_rezimas: bool = False) -> dict:
+def vykdyti_per_grandine(raktas: str, pagrindinis_modelis: str, turinys) -> tuple[dict, str]:
     client = genai.Client(
         api_key=raktas,
         http_options=types.HttpOptions(timeout=35_000),
     )
-    papildoma_pastaba = (
-        "\n    - Čekis gali būti išblukęs, peršviestas arba su šešėliais – atidžiai patikrink skaitmenis (ypač 3/8, 5/6, 1/7) ir pasitikrink, ar Bruto - Tara = Neto."
-        if blankus_rezimas
-        else ""
-    )
-    uzklausa = f"""
-    Iš šios lietuviško asfalto svėrimo čekio nuotraukos ištrauk tikslius duomenis.
-    Taisyklės:
-    - Jei mišinio pavadinimas nukeltas į kitą eilutę (pvz., "50/7" ir kitoje eilutėje "0"), sujunk į vientisą tekstą ("AC 11 AN B 50/70").
-    - Jei parašyta "Sverimas 1" ir "Sverimas 2", didesnis svoris yra "bruto_t", mažesnis – "tara_t".
-    - Svorius iš kg paversk į tonas (padalink iš 1000).
-    - Datą iš "Sverimas 2" visada pateik formatu YYYY-MM-DD (pvz., jei parašyta 10/6/2026, tai reiškia 2026-06-10).
-    - Jei ant čekio yra ranka rašytų pastabų (pvz., apie prastovą), nurašyk jas į "pastabos".{papildoma_pastaba}
-
-    Grąžink TIK JSON objektą su raktais:
-    - "vaztarastis_nr": svėrimo ar važtaraščio numeris (tekstas; jei nėra, "")
-    - "data": data formatu YYYY-MM-DD (jei nėra, "")
-    - "laikas": laikas iš "Sverimas 2" formatu HH:MM (jei nėra, "")
-    - "auto_nr": pilnas automobilio numeris, pvz. "MPS038/TI841" arba "NUT190" (jei nėra, "")
-    - "vezejas": vežėjas (jei nėra, "")
-    - "iskrovimo_vieta": iškrovimo vieta / objektas (jei nėra, "")
-    - "misinys": asfalto mišinio markė (jei nėra, "")
-    - "bruto_t": bruto svoris tonomis (skaičius)
-    - "tara_t": taros svoris tonomis (skaičius)
-    - "neto_t": neto svoris tonomis (skaičius)
-    - "pastabos": ranka rašytos pastabos (jei nėra, "")
-    Jei skaičiaus nėra, įrašyk 0.0.
-    """
-    nuotraukos_dalis = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
-
     kandidatai = [
         pagrindinis_modelis,
         "gemini-3.5-flash-lite",
@@ -465,12 +871,14 @@ def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str, bla
     modeliu_eile = list(dict.fromkeys([m for m in kandidatai if m]))
 
     tekstas = None
+    panaudotas_modelis = pagrindinis_modelis
     paskutine_klaida = None
 
     for bandymas in range(2):
         for modelis in modeliu_eile:
             try:
-                tekstas = iskviesti_modeli(client, nuotraukos_dalis, uzklausa, modelis)
+                tekstas = iskviesti_modeli(client, turinys, modelis)
+                panaudotas_modelis = modelis
                 break
             except Exception as e:
                 paskutine_klaida = e
@@ -485,7 +893,7 @@ def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str, bla
         if tekstas is not None:
             break
         if bandymas == 0:
-            time.sleep(20)
+            time.sleep(15)
 
     if tekstas is None:
         raise paskutine_klaida
@@ -498,399 +906,226 @@ def nuskaityti_ceki(img_bytes: bytes, raktas: str, pagrindinis_modelis: str, bla
     rez = json.loads(tekstas)
     if isinstance(rez, list) and rez:
         rez = rez[0]
-    return rez
+    return rez, panaudotas_modelis
 
 
-def ikelti_demo_duomenis():
-    pavyzdziai = [
-        {
-            "Failas": "demo_cekis_1.jpg",
-            "Svėrimo Nr.": "2734/2026",
-            "Data": "2026-06-10",
-            "Laikas": "08:16",
-            "Auto Nr.": "NUT190",
-            "Vežėjas": 'AB "KELIŲ PRIEŽIŪRA"',
-            "Objektas": "Vyžuonų g. Utena",
-            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70",
-            "Tara (t)": 14.16,
-            "Bruto (t)": 26.68,
-            "Neto (t)": 12.52,
-            "Prastova / Pastabos": "",
-            "Patikra": "✅ OK",
-        },
-        {
-            "Failas": "demo_cekis_2.jpg",
-            "Svėrimo Nr.": "2740/2026",
-            "Data": "2026-06-10",
-            "Laikas": "09:11",
-            "Auto Nr.": "NIY192/JI653",
-            "Vežėjas": 'UAB "BALTIKA BUS"',
-            "Objektas": "Vyžuonų g. Utena",
-            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70",
-            "Tara (t)": 14.08,
-            "Bruto (t)": 40.74,
-            "Neto (t)": 26.66,
-            "Prastova / Pastabos": "Obj. Pr. 9:50–12:20",
-            "Patikra": "📝 Yra pastabų",
-        },
-        {
-            "Failas": "demo_cekis_3.jpg",
-            "Svėrimo Nr.": "2741/2026",
-            "Data": "2026-06-10",
-            "Laikas": "09:20",
-            "Auto Nr.": "MPS038/TI841",
-            "Vežėjas": 'UAB "BALTIKA BUS"',
-            "Objektas": "Vyžuonų g. Utena",
-            "Mišinys": "Asfaltbetonis AC 11 AN B 50/70",
-            "Tara (t)": 13.86,
-            "Bruto (t)": 40.72,
-            "Neto (t)": 26.86,
-            "Prastova / Pastabos": "Prastova įsikrovime 10:00–14:30",
-            "Patikra": "📝 Yra pastabų",
-        },
-    ]
-    st.session_state.duomenys = pavyzdziai
-    st.session_state.apdoroti_failai = {p["Failas"] for p in pavyzdziai}
+def nuskaityti_ceki(
+    img_bytes: bytes,
+    raktas: str,
+    pagrindinis_modelis: str,
+    vaizdo_rezimas: str = "standartinis",
+) -> tuple[dict, str]:
+    papildoma_pastaba = (
+        "\n    - Čekis gali būti išblukęs, peršviestas arba su šešėliais – atidžiai patikrink skaitmenis (ypač 3/8, 5/6, 1/7) ir pasitikrink, ar Bruto - Tara = Neto."
+        if vaizdo_rezimas == "blankus"
+        else ""
+    )
+    uzklausa = f"""
+    Iš šios lietuviško asfalto svėrimo čekio nuotraukos ištrauk tikslius duomenis.
+    Taisyklės:
+    - Jei mišinio pavadinimas nukeltas į kitą eilutę (pvz., "50/7" ir kitoje eilutėje "0"), sujunk į vientisą tekstą ("AC 11 AN B 50/70").
+    - Jei parašyta "Sverimas 1" ir "Sverimas 2", didesnis svoris yra "bruto_t", mažesnis – "tara_t".
+    - Svorius iš kg paversk į tonas (padalink iš 1000).
+    - Datą iš "Sverimas 2" visada pateik formatu YYYY-MM-DD (pvz., jei parašyta 10/6/2026, tai reiškia 2026-06-10).
+    - Jei ant čekio yra ranka rašytų pastabų (pvz., apie prastovą), nurašyk jas į "pastabos" ir jei nurodytas laiko intervalas (pvz. 9:50-12:20), apskaičiuok trukmę minutėmis į "prastova_min".{papildoma_pastaba}
+
+    Grąžink TIK JSON objektą su raktais:
+    - "vaztarastis_nr": svėrimo ar važtaraščio numeris (tekstas; jei nėra, "")
+    - "data": data formatu YYYY-MM-DD (jei nėra, "")
+    - "laikas": laikas iš "Sverimas 2" formatu HH:MM (jei nėra, "")
+    - "auto_nr": pilnas automobilio numeris, pvz. "MPS038/TI841" arba "NUT190" (jei nėra, "")
+    - "vezejas": vežėjas (jei nėra, "")
+    - "iskrovimo_vieta": iškrovimo vieta / objektas (jei nėra, "")
+    - "misinys": asfalto mišinio markė (jei nėra, "")
+    - "bruto_t": bruto svoris tonomis (skaičius)
+    - "tara_t": taros svoris tonomis (skaičius)
+    - "neto_t": neto svoris tonomis (skaičius)
+    - "prastova_min": prastovos trukmė minutėmis (sveikasis skaičius; jei nėra, 0)
+    - "pastabos": ranka rašytos pastabos (jei nėra, "")
+    - "pasitikejimas": bendras nuskaitymo patikimumas procentais 0-100 (sveikasis skaičius)
+    - "paaiskinimas": labai trumpas paaiškinimas lietuviškai
+    Jei skaičiaus nėra, įrašyk 0.
+    """
+    nuotraukos_dalis = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
+    return vykdyti_per_grandine(raktas, pagrindinis_modelis, [nuotraukos_dalis, uzklausa])
 
 
-def sugeneruoti_excel(df_pagrindinis: pd.DataFrame, neto_serija: pd.Series) -> bytes:
+def isskaidyti_uzrasa_di(
+    tekstas: str,
+    data_str: str,
+    objektas_pav: str,
+    raktas: str,
+    pagrindinis_modelis: str,
+) -> tuple[dict, str]:
+    darbu_sarasas = ", ".join([k for k in DARBU_KLASIFIKATORIUS if "Kitas" not in k])
+    uzklausa = f"""
+    Esi kelių darbų vadovo asistentas. Iš laisvo dienos užrašo išskaidyk atliktus darbus ir sunaudotas medžiagas nurašymams.
+    Numatyta data: {data_str}
+    Numatytas objektas: {objektas_pav}
+    Rekomenduojami darbų pavadinimai (naudok artimiausią, jei tinka): {darbu_sarasas}.
+
+    Darbų vadovo užrašas:
+    \"\"\"{tekstas}\"\"\"
+
+    Grąžink TIK JSON objektą su dviem sąrašais:
+    {{
+      "darbai": [
+        {{
+          "darbas": "darbo pavadinimas",
+          "kiekis": 0.0,
+          "mato_vnt": "m / m² / vnt. / t",
+          "darbuotoju_sk": 0,
+          "prastova": "NE arba Buvo",
+          "pastabos": "trumpa pastaba arba prastovos priežastis"
+        }}
+      ],
+      "medziagos": [
+        {{
+          "medziaga": "medžiagos pavadinimas",
+          "kiekis": 0.0,
+          "mato_vnt": "m³ / t / vnt. / m / m² / kg",
+          "pastabos": "trumpa pastaba"
+        }}
+      ]
+    }}
+    Jei tekste paminėtos tik darbų apimtys be medžiagų, "medziagos" grąžink tuščią [].
+    """
+    return vykdyti_per_grandine(raktas, pagrindinis_modelis, [uzklausa])
+
+
+# --- Excel 6 lapų generavimas su gyvomis =SUM() formulėmis ---
+def sugeneruoti_excel(
+    df_cekiai: pd.DataFrame,
+    df_darbai: pd.DataFrame,
+    df_medziagos_bendra: pd.DataFrame,
+    objektas_pav: str,
+    vadovas_pav: str,
+    dienos_planas_t: float,
+    prastovos_ikainis: float,
+    asfalt_kaina: float,
+    storis_cm: float,
+    tankis: float,
+) -> bytes:
     buferis = io.BytesIO()
-    eksporto_df = df_pagrindinis.copy()
-    eksporto_df["Neto (t)"] = neto_serija
+    eksporto_df = df_cekiai.copy() if not df_cekiai.empty else pd.DataFrame(columns=STULPELIAI)
+    for col in ("Tara (t)", "Bruto (t)", "Neto (t)"):
+        if col in eksporto_df.columns:
+            eksporto_df[col] = pd.to_numeric(eksporto_df[col], errors="coerce").fillna(0.0).round(3)
+    if "Prastova (min)" in eksporto_df.columns:
+        eksporto_df["Prastova (min)"] = pd.to_numeric(eksporto_df["Prastova (min)"], errors="coerce").fillna(0).astype(int)
 
-    sumos_eilute = {col: "" for col in eksporto_df.columns}
-    sumos_eilute["Failas"] = "VISO:"
-    sumos_eilute["Neto (t)"] = round(float(neto_serija.sum()), 3)
-    if "Bruto (t)" in eksporto_df.columns:
-        sumos_eilute["Bruto (t)"] = round(float(pd.to_numeric(eksporto_df["Bruto (t)"], errors="coerce").fillna(0).sum()), 3)
-    if "Tara (t)" in eksporto_df.columns:
-        sumos_eilute["Tara (t)"] = round(float(pd.to_numeric(eksporto_df["Tara (t)"], errors="coerce").fillna(0).sum()), 3)
-
-    df_su_suma = pd.concat([eksporto_df, pd.DataFrame([sumos_eilute])], ignore_index=True)
+    n_rows = len(eksporto_df)
 
     with pd.ExcelWriter(buferis, engine="openpyxl") as writer:
-        df_su_suma.to_excel(writer, index=False, sheet_name="Vaztarasciai")
+        # 1 lapas: Važtaraščiai
+        eksporto_df.to_excel(writer, index=False, sheet_name="Vaztarasciai")
+        ws1 = writer.sheets["Vaztarasciai"]
+        sum_row_1 = n_rows + 2
+        if n_rows > 0:
+            ws1.cell(row=sum_row_1, column=1, value="VISO:")
+            for idx_col, col_name in enumerate(eksporto_df.columns, start=1):
+                col_ltr = get_column_letter(idx_col)
+                if col_name in ("Tara (t)", "Bruto (t)", "Neto (t)", "Prastova (min)"):
+                    ws1.cell(row=sum_row_1, column=idx_col, value=f"=SUM({col_ltr}2:{col_ltr}{n_rows + 1})")
 
-        if "Mišinys" in eksporto_df.columns:
+        # 2 lapas: Dienos darbai (užrašų knygutė)
+        darb_df = df_darbai.copy() if not df_darbai.empty else pd.DataFrame(columns=DARBU_STULPELIAI)
+        if "Kiekis" in darb_df.columns:
+            darb_df["Kiekis"] = pd.to_numeric(darb_df["Kiekis"], errors="coerce").fillna(0.0).round(2)
+        darb_df.to_excel(writer, index=False, sheet_name="Dienos_darbai")
+
+        # 3 lapas: Medžiagų nurašymas (detalus + suvestinė)
+        medz_df = df_medziagos_bendra.copy() if not df_medziagos_bendra.empty else pd.DataFrame(columns=MEDZIAGU_STULPELIAI)
+        if "Kiekis" in medz_df.columns:
+            medz_df["Kiekis"] = pd.to_numeric(medz_df["Kiekis"], errors="coerce").fillna(0.0).round(3)
+        medz_df.to_excel(writer, index=False, sheet_name="Medziagu_nurasymas")
+
+        # 4 lapas: Pagal mišinį
+        if not eksporto_df.empty and "Mišinys" in eksporto_df.columns:
             pagal_misini = (
                 eksporto_df.groupby("Mišinys", dropna=False)["Neto (t)"]
                 .agg(Reisų_skaičius="count", Viso_tonų="sum")
                 .reset_index()
             )
-            pagal_misini.to_excel(writer, index=False, sheet_name="Pagal_misini")
+            pagal_misini["Dalis (%)"] = (
+                (pagal_misini["Viso_tonų"] / pagal_misini["Viso_tonų"].sum() * 100).round(1)
+                if pagal_misini["Viso_tonų"].sum() > 0
+                else 0.0
+            )
+        else:
+            pagal_misini = pd.DataFrame(columns=["Mišinys", "Reisų_skaičius", "Viso_tonų", "Dalis (%)"])
+        pagal_misini.to_excel(writer, index=False, sheet_name="Pagal_misini")
 
-        if "Auto Nr." in eksporto_df.columns:
+        # 5 lapas: Pagal transportą
+        if not eksporto_df.empty and "Auto Nr." in eksporto_df.columns:
             grup_stulpeliai = ["Auto Nr."] + (["Vežėjas"] if "Vežėjas" in eksporto_df.columns else [])
             pagal_auto = (
-                eksporto_df.groupby(grup_stulpeliai, dropna=False)["Neto (t)"]
-                .agg(Reisų_skaičius="count", Viso_tonų="sum")
+                eksporto_df.groupby(grup_stulpeliai, dropna=False)
+                .agg(
+                    Reisų_skaičius=("Neto (t)", "count"),
+                    Viso_tonų=("Neto (t)", "sum"),
+                    Prastova_min=("Prastova (min)", "sum"),
+                )
                 .reset_index()
                 .sort_values(by="Viso_tonų", ascending=False)
             )
-            pagal_auto.to_excel(writer, index=False, sheet_name="Pagal_transporta")
-
-        for lapo_pav in writer.sheets:
-            ws = writer.sheets[lapo_pav]
-            for col in ws.columns:
-                max_ilgis = max(len(str(cell.value or "")) for cell in col)
-                ws.column_dimensions[col[0].column_letter].width = min(max_ilgis + 4, 42)
-
-    return buferis.getvalue()
-
-
-if st.session_state.pranesimas:
-    st.success(st.session_state.pranesimas)
-    st.session_state.pranesimas = ""
-
-# --- Pagrindiniai skirtukai ---
-tab1, tab2, tab3 = st.tabs([
-    "📋 Čekių nuskaitymas ir suvestinė",
-    "📊 Grafikai ir logistikos analizė",
-    "🎓 Apie projektą (Pristatymui)",
-])
-
-with tab1:
-    failai = st.file_uploader(
-        "Pasirink čekių nuotraukas iš galerijos arba kompiuterio",
-        type=["jpg", "jpeg", "png"],
-        accept_multiple_files=True,
-    )
-
-    t_col1, t_col2 = st.columns(2)
-    with t_col1:
-        naudoti_kamera = st.toggle("📷 Fotografuoti čekį tiesiogiai įrenginio kamera")
-    with t_col2:
-        blankus_rezimas = st.toggle(
-            "🔍 Blankaus / peršviesto čekio režimas",
-            help="Paryškina išblukusį termopopieriaus šriftą ir padidina kontrastą prieš nuskaitymą.",
-        )
-
-    kameros_nuotrauka = None
-    if naudoti_kamera:
-        kameros_nuotrauka = st.camera_input("Nufotografuok svėrimo čekį")
-
-    visi_ikelti = list(failai) if failai else []
-    if kameros_nuotrauka is not None:
-        visi_ikelti.append(kameros_nuotrauka)
-
-    if visi_ikelti:
-        perziuros_antraste = (
-            f"🖼️ Peržiūrėti įkeltas nuotraukas ({len(visi_ikelti)} vnt. – įjungtas paryškinimo filtras)"
-            if blankus_rezimas
-            else f"🖼️ Peržiūrėti įkeltas nuotraukas ({len(visi_ikelti)} vnt.)"
-        )
-        with st.expander(perziuros_antraste):
-            stulpeliai = st.columns(min(len(visi_ikelti), 4))
-            for idx, f in enumerate(visi_ikelti):
-                perziuros_img = apdoroti_paveiksleli(f, blankus_rezimas=blankus_rezimas)
-                stulpeliai[idx % 4].image(perziuros_img, caption=f.name, use_container_width=True)
-
-    c1, c2, c3 = st.columns([2, 1.2, 1])
-    with c1:
-        paleisti = st.button("🚀 Nuskaityti naujus čekius", type="primary", use_container_width=True)
-    with c2:
-        if st.button("🧪 Demo pavyzdžiai", use_container_width=True, help="Užkrauna 3 pavyzdinius čekius demonstracijai"):
-            ikelti_demo_duomenis()
-            st.rerun()
-    with c3:
-        if st.button("🗑️ Išvalyti", use_container_width=True):
-            st.session_state.duomenys = []
-            st.session_state.apdoroti_failai = set()
-            st.rerun()
-
-    if paleisti:
-        if not api_key:
-            st.error("Trūksta Gemini API rakto. Įvesk jį šoninėje juostoje arba Streamlit Secrets nustatymuose.")
-        elif not visi_ikelti:
-            st.warning("Pirmiausia įkelk bent vieną čekio nuotrauką arba paspausk „Demo pavyzdžiai“.")
+            pagal_auto["Prastova_val"] = (pagal_auto["Prastova_min"] / 60.0).round(2)
+            pagal_auto["Prastovos_kaina_EUR"] = (pagal_auto["Prastova_val"] * prastovos_ikainis).round(2)
         else:
-            nauji_failai = [f for f in visi_ikelti if f.name not in st.session_state.apdoroti_failai]
-            if not nauji_failai:
-                st.info("Visi šie failai jau nuskaityti.")
-            else:
-                progresas = st.progress(0, text="Pradedamas nuskaitymas...")
-                sekmingi = 0
-                bendras_startas = time.time()
+            pagal_auto = pd.DataFrame(columns=["Auto Nr.", "Vežėjas", "Reisų_skaičius", "Viso_tonų", "Prastova_min", "Prastova_val", "Prastovos_kaina_EUR"])
+        pagal_auto.to_excel(writer, index=False, sheet_name="Pagal_transporta")
 
-                for i, failas in enumerate(nauji_failai):
-                    progresas.progress(
-                        i / len(nauji_failai),
-                        text=f"Skaitomas čekis: {failas.name} ({i + 1}/{len(nauji_failai)})...",
-                    )
-                    try:
-                        img_bytes = paruosti_nuotrauka(failas, blankus_rezimas=blankus_rezimas)
-                        d = nuskaityti_ceki(img_bytes, api_key, modelio_pav, blankus_rezimas=blankus_rezimas)
-
-                        bruto = round(float(d.get("bruto_t") or 0.0), 3)
-                        tara = round(float(d.get("tara_t") or 0.0), 3)
-                        neto = round(float(d.get("neto_t") or 0.0), 3)
-                        nr = str(d.get("vaztarastis_nr") or "").strip()
-                        data = normalizuoti_data(str(d.get("data") or ""))
-                        laikas = str(d.get("laikas") or "").strip()
-                        auto = str(d.get("auto_nr") or "").strip().upper()
-                        vezejas = str(d.get("vezejas") or "").strip()
-                        vieta = str(d.get("iskrovimo_vieta") or "").strip()
-                        misinys = str(d.get("misinys") or "").strip()
-                        pastabos = str(d.get("pastabos") or "").strip()
-
-                        ispejimai = []
-                        if bruto > 0 and tara > 0 and abs((bruto - tara) - neto) > 0.05:
-                            ispejimai.append(f"⚠️ Nesutampa ({bruto:.2f}-{tara:.2f}={bruto - tara:.2f})")
-                        if neto <= 0 or neto > 45:
-                            ispejimai.append("⚠️ Įtartinas Neto")
-
-                        dublikatas = any(
-                            (nr and e["Svėrimo Nr."] == nr)
-                            or (
-                                data
-                                and laikas
-                                and auto
-                                and e["Data"] == data
-                                and e["Laikas"] == laikas
-                                and e["Auto Nr."] == auto
-                            )
-                            for e in st.session_state.duomenys
-                        )
-                        if dublikatas:
-                            ispejimai.append("🔁 Galimas dublikatas")
-                        if pastabos:
-                            ispejimai.append("📝 Yra pastabų")
-
-                        st.session_state.duomenys.append({
-                            "Failas": failas.name,
-                            "Svėrimo Nr.": nr,
-                            "Data": data,
-                            "Laikas": laikas,
-                            "Auto Nr.": auto,
-                            "Vežėjas": vezejas,
-                            "Objektas": vieta,
-                            "Mišinys": misinys,
-                            "Tara (t)": tara,
-                            "Bruto (t)": bruto,
-                            "Neto (t)": neto,
-                            "Prastova / Pastabos": pastabos,
-                            "Patikra": ", ".join(ispejimai) if ispejimai else "✅ OK",
-                        })
-                        st.session_state.apdoroti_failai.add(failas.name)
-                        sekmingi += 1
-                    except Exception as klaida:
-                        st.error(f"Nepavyko nuskaityti failo {failas.name}: {klaida}")
-
-                    progresas.progress((i + 1) / len(nauji_failai))
-
-                progresas.empty()
-                trukme = round(time.time() - bendras_startas, 1)
-                if sekmingi > 0:
-                    st.success(f"Sėkmingai nuskaityta čekių: {sekmingi} iš {len(nauji_failai)} (per {trukme} s)")
-
-    st.markdown('<hr class="road-divider">', unsafe_allow_html=True)
-
-    # --- Suvestinės lentelė ir rodikliai ---
-    if st.session_state.duomenys:
-        df = pd.DataFrame(st.session_state.duomenys)
-
-        st.subheader("Dienos suvestinė (duomenis lentelėje gali koreguoti tiesiogiai)")
-        redaguota_df = st.data_editor(
-            df,
-            num_rows="dynamic",
-            use_container_width=True,
-            column_config={
-                "Tara (t)": st.column_config.NumberColumn(format="%.2f t"),
-                "Bruto (t)": st.column_config.NumberColumn(format="%.2f t"),
-                "Neto (t)": st.column_config.NumberColumn(format="%.2f t"),
-                "Prastova / Pastabos": st.column_config.TextColumn(width="large"),
-            },
+        # 6 lapas: Inžinerinė suvestinė
+        viso_neto = float(eksporto_df["Neto (t)"].sum()) if not eksporto_df.empty else 0.0
+        viso_prastova_min = int(eksporto_df["Prastova (min)"].sum()) if not eksporto_df.empty else 0
+        viso_prastova_val = round(viso_prastova_min / 60.0, 2)
+        teorinis_plotas = (viso_neto / tankis) / (storis_cm / 100.0) if (tankis > 0 and storis_cm > 0) else 0.0
+        suvestine_rows = [
+            ("Darbų vadovas", vadovas_pav or "Nenurodytas"),
+            ("Pagrindinis objektas", objektas_pav or "Nenurodytas"),
+            ("Ataskaitos sugeneravimo laikas", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            ("Asfalto reisų skaičius (vnt.)", n_rows),
+            ("Viso atvežta asfalto, Neto (t)", round(viso_neto, 3)),
+            ("Dienos asfalto planas (t)", round(dienos_planas_t, 2)),
+            ("Plano vykdymas (%)", round(viso_neto / dienos_planas_t * 100, 1) if dienos_planas_t > 0 else "Neįvestas"),
+            ("Orientacinė asfalto vertė (€)", round(viso_neto * asfalt_kaina, 2)),
+            ("Projektinis sluoksnio storis (cm)", storis_cm),
+            ("Teorinis padengiamas plotas (m²)", round(teorinis_plotas, 1)),
+            ("Asfalto transporto prastovos (val.)", viso_prastova_val),
+            ("Orientaciniai prastovų nuostoliai (€)", round(viso_prastova_val * prastovos_ikainis, 2)),
+            ("Užfiksuota darbų eilučių knygutėje (vnt.)", len(darb_df)),
+            ("Medžiagų nurašymo eilučių iš viso (vnt.)", len(medz_df)),
+        ]
+        pd.DataFrame(suvestine_rows, columns=["Rodiklis", "Reikšmė"]).to_excel(
+            writer, index=False, sheet_name="Inzinerine_suvestine"
         )
 
-        neto_serija = pd.to_numeric(redaguota_df["Neto (t)"], errors="coerce").fillna(0)
-        viso_neto = float(neto_serija.sum())
-        reisu_sk = len(redaguota_df)
-        vidutinis = viso_neto / reisu_sk if reisu_sk > 0 else 0.0
-        prastovu_sk = int(redaguota_df["Prastova / Pastabos"].astype(str).str.strip().ne("").sum())
+        # --- Profesionalus apipavidalinimas ---
+        hdr_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+        hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        sum_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+        sum_font = Font(name="Calibri", size=10, bold=True, color="1E293B")
+        zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+        body_font = Font(name="Calibri", size=10, color="1F2937")
+        thin_side = Side(style="thin", color="CBD5E1")
+        border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Viso atvežta (Neto)", f"{viso_neto:.2f} t")
-        m2.metric("Reisų skaičius", f"{reisu_sk} vnt.")
-        m3.metric("Vidutinis krovinys", f"{vidutinis:.2f} t")
-        if dienos_planas > 0:
-            likutis = dienos_planas - viso_neto
-            m4.metric("Likutis iki plano", f"{likutis:.2f} t")
-            procentai = min(max(viso_neto / dienos_planas, 0.0), 1.0)
-            st.progress(procentai, text=f"Dienos plano vykdymas: {viso_neto:.2f} t iš {dienos_planas:.2f} t ({procentai * 100:.1f} %)")
-        else:
-            m4.metric("Fiksuota prastovų / pastabų", f"{prastovu_sk} vnt.")
+        for lapo_pav, ws in writer.sheets.items():
+            ws.freeze_panes = "A2"
+            if ws.max_row > 1:
+                ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
 
-        if "Mišinys" in redaguota_df.columns and redaguota_df["Mišinys"].astype(str).str.strip().any():
-            st.subheader("Suvestinė pagal asfalto mišinio markę")
-            temp_df = redaguota_df.copy()
-            temp_df["Neto (t)"] = neto_serija
-            pagal_misini = (
-                temp_df.groupby("Mišinys", dropna=False)["Neto (t)"]
-                .agg(Reisai="count", Viso_tonų="sum")
-                .reset_index()
-            )
-            st.dataframe(
-                pagal_misini,
-                use_container_width=True,
-                hide_index=True,
-                column_config={"Viso_tonų": st.column_config.NumberColumn(format="%.2f t")},
-            )
-
-        excel_baitai = sugeneruoti_excel(redaguota_df, neto_serija)
-        failo_pav = f"asfalto_suvestine_{objektas.replace(' ', '_')}.xlsx" if objektas else "asfalto_suvestine.xlsx"
-
-        st.download_button(
-            label="📥 Atsisiųsti pilną Excel ataskaitą (3 lapai, .xlsx)",
-            data=excel_baitai,
-            file_name=failo_pav,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-    else:
-        st.info("Įkelk čekių nuotraukas viršuje, atkurk pamainą iš .xlsx šoninėje juostoje arba paspausk **🧪 Demo pavyzdžiai**.")
-
-with tab2:
-    if not st.session_state.duomenys:
-        st.info("Pirmajame skirtuke nuskaityk čekius arba įkelk **Demo pavyzdžius**, kad pasirodytų grafikai.")
-    else:
-        graf_df = pd.DataFrame(st.session_state.duomenys)
-        graf_df["Neto (t)"] = pd.to_numeric(graf_df["Neto (t)"], errors="coerce").fillna(0)
-        graf_df = graf_df.sort_values(by=["Data", "Laikas"]).reset_index(drop=True)
-        graf_df["Kaupiamasis_t"] = graf_df["Neto (t)"].cumsum()
-        graf_df["Reisas_etikete"] = graf_df["Laikas"].replace("", "Be laiko") + " (" + graf_df["Auto Nr."] + ")"
-
-        g1, g2 = st.columns(2)
-
-        with g1:
-            st.subheader("⏱️ Tiekimo ritmas pagal laiką")
-            st.caption("Rodo kiekvieno reiso svorį (stulpeliai) ir bendrą augantį kiekį (linija).")
-            bar = (
-                alt.Chart(graf_df)
-                .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, color="#334155", opacity=0.9)
-                .encode(
-                    x=alt.X("Reisas_etikete:N", title="Reisas (Laikas ir Auto Nr.)", sort=None),
-                    y=alt.Y("Neto (t):Q", title="Reiso krovinys (t)"),
-                    tooltip=["Svėrimo Nr.", "Data", "Laikas", "Auto Nr.", "Neto (t)", "Prastova / Pastabos"],
-                )
-            )
-            line = (
-                alt.Chart(graf_df)
-                .mark_line(color="#D97706", strokeWidth=3, point=True)
-                .encode(
-                    x=alt.X("Reisas_etikete:N", sort=None),
-                    y=alt.Y("Kaupiamasis_t:Q", title="Kaupiamasis kiekis (t)"),
-                    tooltip=["Laikas", "Kaupiamasis_t"],
-                )
-            )
-            st.altair_chart((bar + line).resolve_scale(y="independent").properties(height=340), use_container_width=True)
-
-        with g2:
-            st.subheader("🚛 Kiekiai pagal transportą")
-            st.caption("Kiek tonų asfalto atvežė kiekvienas savivartis.")
-            auto_suvestine = (
-                graf_df.groupby("Auto Nr.", as_index=False)
-                .agg(Viso_t=("Neto (t)", "sum"), Reisai=("Neto (t)", "count"))
-                .sort_values("Viso_t", ascending=False)
-            )
-            auto_chart = (
-                alt.Chart(auto_suvestine)
-                .mark_bar(cornerRadiusTopRight=5, cornerRadiusBottomRight=5, color="#D97706")
-                .encode(
-                    x=alt.X("Viso_t:Q", title="Atvežta viso (t)"),
-                    y=alt.Y("Auto Nr.:N", title="Automobilis", sort="-x"),
-                    tooltip=["Auto Nr.", "Reisai", "Viso_t"],
-                )
-                .properties(height=340)
-            )
-            st.altair_chart(auto_chart, use_container_width=True)
-
-        st.markdown('<hr class="road-divider">', unsafe_allow_html=True)
-        st.subheader("📐 Teorinio paklojimo ploto skaičiuoklė")
-        s1, s2, s3 = st.columns(3)
-        with s1:
-            storis_cm = st.number_input("Projektinis sluoksnio storis (cm)", min_value=1.0, max_value=30.0, value=4.0, step=0.5)
-        with s2:
-            tankis = st.number_input("Sutankinto asfalto tankis (t/m³)", min_value=2.0, max_value=2.7, value=2.40, step=0.02)
-        with s3:
-            bendras_svoris = float(graf_df["Neto (t)"].sum())
-            plotas_m2 = (bendras_svoris / tankis) / (storis_cm / 100.0) if (tankis > 0 and storis_cm > 0) else 0.0
-            st.metric("Orientacinis padengiamas plotas", f"{plotas_m2:,.0f} m²".replace(",", " "))
-
-with tab3:
-    st.subheader("Projekto techninė architektūra ir sprendimai")
-    st.markdown(
-        """
-        ### 1. Sprendžiama problema kelių tiesybos objekte
-        Asfalto klojimo metu darbų vadovas per pamainą gauna dešimtis popierinių svėrimo čekių iš skirtingų bazės svarstyklių ir vežėjų.
-        Rankinis duomenų suvedimas užima daug laiko, padidina klaidų riziką ir apsunkina operatyvų dienos kiekio bei prastovų sekimą.
-
-        ### 2. Kaip veikia sistema
-        1. **Duomenų surinkimas:** Nuotraukos įkeliamos arba nufotografuojamos tiesiai telefonu objekte (`Streamlit` sąsaja).
-        2. **Vaizdo optimizavimas:** `Pillow` biblioteka ištiesina nuotraukos orientaciją (EXIF), o blankaus čekio režime automatiškai padidina kontrastą ir šrifto ryškumą.
-        3. **Dirbtinio intelekto atpažinimas:** Multimodalinis `Gemini Flash` modelis ištraukia struktūrizuotus JSON duomenis, sujungia į kitas eilutes nukeltus mišinių pavadinimus ir perskaito **rankraštines prastovų pastabas**.
-        4. **Automatinė kontrolė ir tęstinumas:** Sistema tikrina svorių balansą ($Bruto - Tara = Neto$), įspėja apie dublikatus ir leidžia bet kada pratęsti pamainą įkeliant anksčiau išsaugotą `.xlsx` failą.
-        5. **Analitika ir eksportas:** Duomenys atvaizduojami grafikuose ir eksportuojami į kelių lapų `.xlsx` ataskaitą apskaitai.
-        """
-    )
-
-# --- FAILO PABAIGA ---
+            for r_idx in range(1, ws.max_row + 1):
+                is_hdr = r_idx == 1
+                is_sum = lapo_pav == "Vaztarasciai" and n_rows > 0 and r_idx == sum_row_1
+                for c_idx in range(1, ws.max_column + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    cell.border = border
+                    if is_hdr:
+                        cell.fill = hdr_fill
+                        cell.font = hdr_font
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                    elif is_sum:
+                        cell.fill = sum_fill
+                        cell.font = sum_font
+                        if isinstance(cell.value
