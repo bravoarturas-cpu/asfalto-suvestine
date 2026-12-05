@@ -153,7 +153,7 @@ st.markdown(
         width: 165px;
         max-width: 60%;
         height: auto;
-        border-radius: 11 px;
+        border-radius: 8px;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
     }}
     .home-title {{
