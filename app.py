@@ -19,7 +19,7 @@ except ImportError:
     types = None
 
 st.set_page_config(
-    page_title="Kelių darbų knygutė",
+    page_title="Kelių darbų suvestinė",
     page_icon="🛣️",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -582,7 +582,7 @@ today_str = current_dt.strftime("%Y-%m-%d")
 
 # --- PRADINIS EKRANAS ---
 if st.session_state.page == "home":
-    st.title("🛣️ Kelių darbų knygutė")
+    st.title("🛣️ Kelių darbų suvestinė")
     if sheets_connected:
         st.caption(f"🟢 Prijungta prie „Google Sheets“ · {today_str} {current_dt.strftime('%H:%M')}")
     else:
@@ -716,12 +716,15 @@ elif st.session_state.page == "vaztarasciai":
             st.session_state[f"vaz_time_{rid}"] = now_lt().strftime("%H:%M")
 
         with st.container(border=True):
-            h_col, del_col = st.columns([5, 1])
+            h_col, del_col = st.columns([5, 1], vertical_alignment="center")
             h_col.markdown(f"**Važtaraštis #{idx + 1}**")
-            if len(st.session_state.vaz_rows) > 1:
-                if del_col.button("❌", key=f"rm_vaz_{rid}"):
+            if del_col.button("✕", key=f"rm_vaz_{rid}", help="Uždaryti / išvalyti važtaraštį", use_container_width=True):
+                if len(st.session_state.vaz_rows) > 1:
                     st.session_state.vaz_rows.remove(rid)
-                    st.rerun()
+                else:
+                    st.session_state.vaz_row_counter += 1
+                    st.session_state.vaz_rows = [st.session_state.vaz_row_counter]
+                st.rerun()
 
             d_col, t_col, nr_col = st.columns([2, 1.3, 2])
             row_date = d_col.date_input("Data", key=f"vaz_date_{rid}")
@@ -882,12 +885,15 @@ elif st.session_state.page == "darbai":
     collected_works = []
     for idx, rid in enumerate(st.session_state.work_rows):
         with st.container(border=True):
-            h_col, del_col = st.columns([5, 1])
+            h_col, del_col = st.columns([5, 1], vertical_alignment="center")
             h_col.markdown(f"**Darbas #{idx + 1}**")
-            if len(st.session_state.work_rows) > 1:
-                if del_col.button("❌", key=f"rm_work_{rid}"):
+            if del_col.button("✕", key=f"rm_work_{rid}", help="Uždaryti / išvalyti darbą", use_container_width=True):
+                if len(st.session_state.work_rows) > 1:
                     st.session_state.work_rows.remove(rid)
-                    st.rerun()
+                else:
+                    st.session_state.work_row_counter += 1
+                    st.session_state.work_rows = [st.session_state.work_row_counter]
+                st.rerun()
 
             darbo_tipas = st.selectbox("Darbo tipas", DARBU_SARASAS, key=f"work_sel_{rid}")
             if darbo_tipas == "Kitas darbas":
@@ -1003,12 +1009,15 @@ elif st.session_state.page == "medziagos":
     collected_rows = []
     for idx, rid in enumerate(st.session_state.mat_rows):
         with st.container(border=True):
-            h_col, del_col = st.columns([5, 1])
+            h_col, del_col = st.columns([5, 1], vertical_alignment="center")
             h_col.markdown(f"**Medžiaga #{idx + 1}**")
-            if len(st.session_state.mat_rows) > 1:
-                if del_col.button("❌", key=f"rm_row_{rid}"):
+            if del_col.button("✕", key=f"rm_row_{rid}", help="Uždaryti / išvalyti medžiagą", use_container_width=True):
+                if len(st.session_state.mat_rows) > 1:
                     st.session_state.mat_rows.remove(rid)
-                    st.rerun()
+                else:
+                    st.session_state.mat_row_counter += 1
+                    st.session_state.mat_rows = [st.session_state.mat_row_counter]
+                st.rerun()
 
             medz = st.selectbox("Medžiaga", MEDZIAGU_SARASAS, key=f"mat_sel_{rid}")
             if medz == "Kita medžiaga":
