@@ -91,6 +91,7 @@ def get_base64_image() -> str | None:
 
 def get_logo_b64() -> tuple[str, str] | None:
     candidates = (
+        "Screenshot 2026-12-05 060728.png",
         "logo.png",
         "logo.jpg",
         "logo.jpeg",
@@ -152,7 +153,7 @@ st.markdown(
         width: 165px;
         max-width: 60%;
         height: auto;
-        border-radius: 12px;
+        border-radius: 14px;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
     }}
     .home-title {{
@@ -653,7 +654,7 @@ if st.session_state.page == "home":
             unsafe_allow_html=True,
         )
 
-    st.markdown('<h1 class="home-title">🛣️ Kelių darbų suvestinė</h1>', unsafe_allow_html=True)
+    st.markdown('<h1 class="home-title">Kelių darbų suvestinė</h1>', unsafe_allow_html=True)
     if sheets_connected:
         st.markdown(
             f'<div class="home-status">🟢 Prijungta prie „Google Sheets“ · {today_str} {current_dt.strftime("%H:%M")}</div>',
