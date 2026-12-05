@@ -89,6 +89,25 @@ def get_base64_image() -> str | None:
     return None
 
 
+def get_logo_b64() -> tuple[str, str] | None:
+    candidates = (
+        "logo.png",
+        "logo.jpg",
+        "logo.jpeg",
+        "logo.webp",
+        "assets/logo.png",
+        "assets/logo.jpg",
+        "assets/logo.jpeg",
+    )
+    for name in candidates:
+        p = Path(name)
+        if p.exists():
+            ext = p.suffix.lower()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            return base64.b64encode(p.read_bytes()).decode("utf-8"), mime
+    return None
+
+
 bg_b64 = get_base64_image()
 if bg_b64:
     bg_layer_css = f"""
@@ -123,6 +142,31 @@ st.markdown(
         max-width: 540px;
         padding-top: 1.1rem;
         padding-bottom: 4rem;
+    }}
+    .app-logo-wrap {{
+        display: flex;
+        justify-content: center;
+        margin-bottom: 0.4rem;
+    }}
+    .app-logo-wrap img {{
+        width: 165px;
+        max-width: 60%;
+        height: auto;
+        border-radius: 12px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }}
+    .home-title {{
+        text-align: center;
+        margin: 0.2rem 0 0.35rem 0;
+        font-size: 2rem;
+        font-weight: 700;
+        color: #f3f5f8 !important;
+    }}
+    .home-status {{
+        text-align: center;
+        font-size: 0.88rem;
+        color: #d1d5db !important;
+        margin-bottom: 0.9rem;
     }}
     div[data-testid="stVerticalBlockBorderWrapper"] {{
         background-color: rgba(18, 22, 29, 0.80) !important;
@@ -601,9 +645,20 @@ today_str = current_dt.strftime("%Y-%m-%d")
 
 # --- PRADINIS EKRANAS ---
 if st.session_state.page == "home":
-    st.title("🛣️ Kelių darbų suvestinė")
+    logo_data = get_logo_b64()
+    if logo_data:
+        logo_b64, logo_mime = logo_data
+        st.markdown(
+            f'<div class="app-logo-wrap"><img src="data:{logo_mime};base64,{logo_b64}" alt="I-KI-5"></div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown('<h1 class="home-title">🛣️ Kelių darbų suvestinė</h1>', unsafe_allow_html=True)
     if sheets_connected:
-        st.caption(f"🟢 Prijungta prie „Google Sheets“ · {today_str} {current_dt.strftime('%H:%M')}")
+        st.markdown(
+            f'<div class="home-status">🟢 Prijungta prie „Google Sheets“ · {today_str} {current_dt.strftime("%H:%M")}</div>',
+            unsafe_allow_html=True,
+        )
     else:
         st.warning("🟡 Demo režimas (duomenys laikomi tik sesijoje). Prijunk „Google Sheets“ per Secrets.")
 
